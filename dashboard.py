@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, quote, urlparse
 BASE_DIR = Path.home() / "ingest_vod"
 BACKUP_DIR = BASE_DIR / "backups"
 JOBS_FILE = BASE_DIR / "jobs.conf"
+SETTINGS_FILE = BASE_DIR / "settings.conf"
 HISTORY_FILE = BASE_DIR / "history.log"
 PROGRESS_LOG = BASE_DIR / "progress.log"
 OUT_LOG = BASE_DIR / "ingest.log"
@@ -38,6 +39,15 @@ ALLOWED_MODES = ("flat", "recursive", "flatten")
 ALLOWED_REMOTE_TYPES = ("ftp", "sftp", "smb")
 REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 PORT_RE = re.compile(r"^[0-9]{1,5}$")
+INT_RE = re.compile(r"^[0-9]{1,3}$")
+DEFAULT_SETTINGS = {
+    "MAX_PARALLEL_JOBS": "2",
+    "LIMITER_ENABLED": "1",
+    "TPSLIMIT": "1",
+    "TPSLIMIT_BURST": "1",
+    "TRANSFERS": "1",
+    "CHECKERS": "1",
+}
 JOBS_HEADER = "# Format: zrodlo|dst_remote|katalog_temp|katalog_docelowy|maska|tryb(flat/recursive/flatten)|wyklucz"
 
 # session_id -> {"csrf": str, "expires": float}
@@ -145,6 +155,7 @@ def get_rclone_remotes() -> List[Dict[str, str]]:
                 "host": str(cfg.get("host", "")),
                 "port": str(cfg.get("port", "")),
                 "user": str(cfg.get("user", "")),
+                "concurrency": str(cfg.get("concurrency", "")),
                 "has_pass": "tak" if cfg.get("pass") else "nie",
             }
         )
@@ -230,7 +241,41 @@ def save_jobs(jobs: List[List[str]]) -> None:
     os.replace(tmp, JOBS_FILE)
 
 
-def get_active_transfer() -> Optional[str]:
+def read_settings() -> Dict[str, str]:
+    cfg = dict(DEFAULT_SETTINGS)
+    if not SETTINGS_FILE.exists():
+        return cfg
+    try:
+        for line in SETTINGS_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k in cfg and INT_RE.match(v):
+                cfg[k] = v
+    except Exception:
+        pass
+    return cfg
+
+
+def save_settings(cfg: Dict[str, str]) -> None:
+    lines = [f"{k}={cfg[k]}" for k in DEFAULT_SETTINGS]
+    backup_file(SETTINGS_FILE)
+    tmp = SETTINGS_FILE.with_suffix(".conf.tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SETTINGS_FILE)
+
+
+def has_active_locks() -> bool:
+    if LOCK_DIR.exists():
+        return True
+    tmp = Path("/tmp")
+    return any(tmp.glob("ingest_vod_remote_*.lock")) or any(tmp.glob("ingest_vod_slot_*.lock"))
+
+
+def get_active_transfers() -> List[str]:
     try:
         res = subprocess.run(
             ["pgrep", "-fl", "rclone copyto"],
@@ -240,42 +285,48 @@ def get_active_transfer() -> Optional[str]:
             shell=False,
             check=False,
         )
-        line = res.stdout.strip().splitlines()
-        return line[0] if line else None
+        return [l for l in res.stdout.strip().splitlines() if l.strip()]
     except Exception:
-        return None
+        return []
 
 
-def read_progress() -> Optional[Dict[str, object]]:
-    if not PROGRESS_LOG.exists():
-        return None
-    for line in reversed(read_tail(PROGRESS_LOG, 30)):
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        stats = obj.get("stats") or {}
-        transferring = stats.get("transferring") or []
-        if transferring:
-            t = transferring[0]
-            size = int(t.get("size") or 0)
-            done = int(t.get("bytes") or 0)
-            pct = int((done / size) * 100) if size > 0 else 0
-            return {
-                "name": str(t.get("name", "")),
-                "pct": min(max(pct, 0), 100),
-                "done_gb": done / (1024 ** 3),
-                "size_gb": size / (1024 ** 3),
-                "speed_mbs": float(t.get("speed") or 0.0) / (1024 ** 2),
-                "eta": t.get("eta"),
-            }
-    return None
+def read_all_progress() -> List[Dict[str, object]]:
+    results: List[Dict[str, object]] = []
+    candidates = sorted(BASE_DIR.glob("progress_*.log"))
+    if PROGRESS_LOG.exists():
+        candidates.append(PROGRESS_LOG)
+    for path in candidates:
+        label = path.stem.replace("progress_", "", 1) if path != PROGRESS_LOG else "transfer"
+        for line in reversed(read_tail(path, 30)):
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            stats = obj.get("stats") or {}
+            transferring = stats.get("transferring") or []
+            if transferring:
+                t = transferring[0]
+                size = int(t.get("size") or 0)
+                done = int(t.get("bytes") or 0)
+                pct = int((done / size) * 100) if size > 0 else 0
+                results.append({
+                    "remote": label,
+                    "name": str(t.get("name", "")),
+                    "pct": min(max(pct, 0), 100),
+                    "done_gb": done / (1024 ** 3),
+                    "size_gb": size / (1024 ** 3),
+                    "speed_mbs": float(t.get("speed") or 0.0) / (1024 ** 2),
+                    "eta": t.get("eta"),
+                })
+                break
+    return results
 
 
 def nav_html(active: str, logged_in: bool, csrf: str) -> str:
     tabs = [
         ("status", "/", "Status"),
         ("jobs", "/jobs", "Zadania (jobs.conf)"),
+        ("settings", "/settings", "Limity"),
         ("remotes", "/remotes", "Połączenia (rclone)"),
     ]
     links = "".join(
@@ -366,35 +417,41 @@ def wrap_page(
 
 
 def build_status_page(logged_in: bool, csrf: str, msg: str, err: str) -> bytes:
-    locked = LOCK_DIR.exists()
-    active_cmd = get_active_transfer()
-    progress = read_progress() if active_cmd else None
+    locked = has_active_locks()
+    active_cmds = get_active_transfers()
+    progresses = read_all_progress() if active_cmds else []
+    cfg = read_settings()
     jobs = read_jobs()
     history_count = count_lines(HISTORY_FILE)
     log_lines = list(reversed(read_tail(OUT_LOG, 25)))
     err_lines = list(reversed(read_new_errors(20)))
+    lim_state = "WŁ" if cfg["LIMITER_ENABLED"] == "1" else "WYŁ"
 
-    if active_cmd:
-        status_badge = '<span class="badge running">TRANSFER W TOKU</span>'
-        if progress:
-            fname = html.escape(str(progress["name"]) or "Plik w trakcie transferu")
-            pct = int(progress["pct"])
-            eta = f'{progress["eta"]} s' if progress["eta"] is not None else "—"
-            status_detail = (
-                f'<div><strong>{fname}</strong></div>'
+    if active_cmds:
+        status_badge = f'<span class="badge running">TRANSFER ({len(active_cmds)}/{cfg["MAX_PARALLEL_JOBS"]})</span>'
+        parts = []
+        for pr in progresses:
+            fname = html.escape(str(pr["name"]) or "Plik w trakcie transferu")
+            rlabel = html.escape(str(pr["remote"]))
+            pct = int(pr["pct"])
+            eta = f'{pr["eta"]} s' if pr["eta"] is not None else "—"
+            parts.append(
+                f'<div style="margin-bottom:10px;"><div><strong>[{rlabel}] {fname}</strong></div>'
                 f'<div class="bar"><div class="fill" style="width:{pct}%"></div></div>'
-                f'<div class="muted">{pct}% ({progress["done_gb"]:.2f} GB / {progress["size_gb"]:.2f} GB) · '
-                f'{progress["speed_mbs"]:.2f} MB/s · ETA: {html.escape(eta)}</div>'
-                f'<pre style="margin-top:8px;">{html.escape(active_cmd)}</pre>'
+                f'<div class="muted">{pct}% ({pr["done_gb"]:.2f} GB / {pr["size_gb"]:.2f} GB) · '
+                f'{pr["speed_mbs"]:.2f} MB/s · ETA: {html.escape(eta)}</div></div>'
             )
-        else:
-            status_detail = f'<pre>{html.escape(active_cmd)}</pre>'
+        cmd_text = html.escape("\n".join(active_cmds))
+        status_detail = "".join(parts) + f'<pre style="margin-top:8px;">{cmd_text}</pre>'
     elif locked:
         status_badge = '<span class="badge running">SKANOWANIE / PRZENOSZENIE</span>'
         status_detail = "Skrypt sprawdza FTP lub wykonuje moveto."
     else:
         status_badge = '<span class="badge idle">OCZEKUJE (CYKL CO 5 MIN)</span>'
-        status_detail = "Brak aktywnego transferu w tej chwili."
+        status_detail = (
+            f'Brak aktywnego transferu. Limit równoległy: {html.escape(cfg["MAX_PARALLEL_JOBS"])} · '
+            f'Limiter TPS: {lim_state} ({html.escape(cfg["TPSLIMIT"])}/{html.escape(cfg["TPSLIMIT_BURST"])})'
+        )
 
     jobs_rows = "".join(
         f"<tr><td>{html.escape(j[0])}</td><td>{html.escape(j[1] + ':' + j[3])}</td>"
@@ -562,6 +619,7 @@ def build_remotes_page(csrf: str, msg: str = "", err: str = "") -> bytes:
           <td>{html.escape(r["host"])}</td>
           <td>{html.escape(r["port"])}</td>
           <td>{html.escape(r["user"])}</td>
+          <td>{html.escape(r.get("concurrency") or "domyślne")}</td>
           <td>{html.escape(r["has_pass"])}</td>
           <td style="white-space:nowrap;">
             <a class="btn-secondary" href="/remotes/edit?name={quote(r['name'])}" style="margin-right:4px;">Edytuj</a>
@@ -578,7 +636,7 @@ def build_remotes_page(csrf: str, msg: str = "", err: str = "") -> bytes:
           </td>
         </tr>"""
     if not rows:
-        rows = '<tr><td colspan="7">Brak skonfigurowanych połączeń w rclone.</td></tr>'
+        rows = '<tr><td colspan="8">Brak skonfigurowanych połączeń w rclone.</td></tr>'
 
     type_opts = "".join(f'<option value="{t}">{t.upper()}</option>' for t in ALLOWED_REMOTE_TYPES)
     body = f"""
@@ -586,7 +644,7 @@ def build_remotes_page(csrf: str, msg: str = "", err: str = "") -> bytes:
       <div class="label">Połączenia rclone</div>
       <p class="muted">Hasła nigdy nie są odczytywane ani wysyłane do przeglądarki. Przed każdą zmianą tworzony jest backup w ~/ingest_vod/backups/.</p>
       <table>
-        <thead><tr><th>Nazwa</th><th>Typ</th><th>Host</th><th>Port</th><th>Użytkownik</th><th>Hasło zapisane</th><th>Akcje</th></tr></thead>
+        <thead><tr><th>Nazwa</th><th>Typ</th><th>Host</th><th>Port</th><th>Użytkownik</th><th>Concurrency</th><th>Hasło zapisane</th><th>Akcje</th></tr></thead>
         <tbody>{rows}</tbody>
       </table>
     </div>
@@ -625,6 +683,7 @@ def build_remote_edit_page(name: str, csrf: str, msg: str = "", err: str = "") -
     rhost = html.escape(r["host"])
     rport = html.escape(r["port"])
     ruser = html.escape(r["user"])
+    rconc = html.escape(r.get("concurrency", ""))
     body = f"""
     <div class="card">
       <div class="label">Edycja połączenia rclone: {rname}</div>
@@ -640,6 +699,7 @@ def build_remote_edit_page(name: str, csrf: str, msg: str = "", err: str = "") -
           <div><label class="muted">Port (opcjonalnie)</label><input name="port" value="{rport}" pattern="[0-9]{{1,5}}"></div>
           <div><label class="muted">Użytkownik</label><input name="user" value="{ruser}" autocomplete="off"></div>
           <div><label class="muted">Nowe hasło (zostaw puste, aby nie zmieniać)</label><input type="password" name="pass" autocomplete="new-password"></div>
+          <div><label class="muted">Concurrency (opcjonalnie, np. 1 dla FTP)</label><input name="concurrency" value="{rconc}" pattern="[0-9]{{1,2}}"></div>
         </div>
         <button class="btn" type="submit">Zapisz zmiany</button>
         <a class="btn-secondary" href="/remotes" style="margin-left:8px;">Anuluj</a>
@@ -647,6 +707,25 @@ def build_remote_edit_page(name: str, csrf: str, msg: str = "", err: str = "") -
     </div>
     """
     return wrap_page("Edycja połączenia", body, "remotes", True, csrf, msg, err, auto_refresh=False)
+
+
+
+def build_settings_page(csrf: str, msg: str = "", err: str = "") -> bytes:
+    cfg = read_settings()
+    body = f"""
+    <div class="card">
+      <div class="label">Limity równoległości (settings.conf)</div>
+      <p class="muted">Z jednego serwera źródłowego (remote) idzie zawsze maksymalnie 1 zadanie. Poniższy limit określa, ile zadań z <strong>różnych</strong> serwerów źródłowych może działać jednocześnie.</p>
+      <form method="post" action="/settings/save">
+        <input type="hidden" name="csrf" value="{html.escape(csrf)}">
+        <div class="form-grid">
+          <div><label class="muted">Maks. równoległych pobrań z różnych serwerów (1–8)</label><input type="number" name="MAX_PARALLEL_JOBS" min="1" max="8" value="{html.escape(cfg["MAX_PARALLEL_JOBS"])}" required></div>
+        </div>
+        <button class="btn" type="submit">Zapisz limit</button>
+      </form>
+    </div>
+    """
+    return wrap_page("Limity", body, "settings", True, csrf, msg, err, auto_refresh=False)
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -744,6 +823,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._redirect("/jobs?err=" + quote("Nieprawidłowy indeks zadania."))
                 return
             self._send_html(build_job_edit_page(idx, csrf, msg, err))
+            return
+        if parsed.path == "/settings":
+            if not logged_in:
+                self._redirect("/login?err=" + quote("Zaloguj się, aby zmieniać limity."))
+                return
+            self._send_html(build_settings_page(csrf, msg, err))
             return
         if parsed.path == "/jobs":
             if not logged_in:
@@ -852,6 +937,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._redirect("/?msg=" + quote("Wyczyszczono widok błędów."))
             return
 
+        if parsed.path == "/settings/save":
+            try:
+                raw = form.get("MAX_PARALLEL_JOBS", "").strip()
+                if not INT_RE.match(raw) or not (1 <= int(raw) <= 8):
+                    raise ValueError("Nieprawidłowa wartość dla MAX_PARALLEL_JOBS (zakres 1–8).")
+                new_cfg = dict(DEFAULT_SETTINGS)
+                new_cfg["MAX_PARALLEL_JOBS"] = raw
+                save_settings(new_cfg)
+                self._redirect("/settings?msg=" + quote("Zapisano limit równoległych pobrań."))
+            except Exception as e:
+                self._redirect("/settings?err=" + quote(str(e)))
+            return
+
         if parsed.path == "/jobs/add":
             try:
                 mode = form.get("mode", "flat")
@@ -952,6 +1050,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 port = form.get("port", "").strip()
                 user = clean_field(form.get("user", ""), 128)
                 password = form.get("pass", "")
+                concurrency = form.get("concurrency", "").strip()
                 if not REMOTE_NAME_RE.match(name):
                     raise ValueError("Nazwa może zawierać tylko litery, cyfry, _ i - (1–32 znaki).")
                 if rtype not in ALLOWED_REMOTE_TYPES:
@@ -960,6 +1059,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     raise ValueError("Host jest wymagany.")
                 if port and (not PORT_RE.match(port) or not (1 <= int(port) <= 65535)):
                     raise ValueError("Nieprawidłowy port (1–65535).")
+                if concurrency and (not INT_RE.match(concurrency) or not (1 <= int(concurrency) <= 32)):
+                    raise ValueError("Nieprawidłowe concurrency (1–32).")
 
                 conf = get_rclone_conf_path()
                 if conf and conf.exists():
@@ -977,6 +1078,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     args.extend(["user", user])
                 if password:
                     args.extend(["pass", password])
+                if concurrency:
+                    args.extend(["concurrency", concurrency])
 
                 res = subprocess.run(args, capture_output=True, text=True, timeout=15, shell=False, check=False)
                 if res.returncode != 0:

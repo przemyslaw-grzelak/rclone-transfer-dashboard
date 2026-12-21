@@ -5,6 +5,7 @@ backups/
 
 # Konfiguracja produkcyjna
 jobs.conf
+settings.conf
 
 # Logi i pliki robocze
 *.log
