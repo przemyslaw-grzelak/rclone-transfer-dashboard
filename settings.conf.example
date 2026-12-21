@@ -1,0 +1,7 @@
+# Przykladowa konfiguracja limitow (skopiuj jako settings.conf)
+MAX_PARALLEL_JOBS=2
+LIMITER_ENABLED=1
+TPSLIMIT=1
+TPSLIMIT_BURST=1
+TRANSFERS=1
+CHECKERS=1
