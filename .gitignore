@@ -1,0 +1,20 @@
+# Sekrety i autoryzacja
+.panel_auth
+rclone.conf
+backups/
+
+# Konfiguracja produkcyjna
+jobs.conf
+
+# Logi i pliki robocze
+*.log
+*.err
+.err_offset
+*.bak
+*.bak_*
+*.tmp
+
+# Python / macOS
+__pycache__/
+*.pyc
+.DS_Store

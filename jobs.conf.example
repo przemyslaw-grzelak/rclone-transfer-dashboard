@@ -1,0 +1,3 @@
+# Format: zrodlo|dst_remote|katalog_temp|katalog_docelowy|maska|tryb(flat/recursive/flatten)|wyklucz
+src_ftp:incoming|dst_sftp|/mnt/storage/temp|/mnt/storage/final|*.{mxf,MXF}|flat|
+src_ftp2:|dst_smb|D/Provider/temp|D/Provider/archsrc_ftp2:|dst_satten|exclude_dir/**
