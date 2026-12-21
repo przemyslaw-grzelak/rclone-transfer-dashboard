@@ -38,3 +38,18 @@ Ze względu na restrykcyjne limity połączeń na najbardziej wrażliwych zewnę
 1. Skopiuj szablon konfiguracji i uzupełnij własne połączenia oraz ścieżki:
    ```bash
    cp jobs.conf.example jobs.conf
+
+## Podgląd panelu
+
+### Status
+![Status panelu](docs/images/preview_transfer_files_status.png)
+
+### Zadania (`jobs.conf`)
+![Zadania](docs/images/preview_transfer_files_zadania.png)
+
+### Limity (`settings.conf`)
+![Limity](docs/images/preview_transfer_files_limity.png)
+
+### Połączenia (`rclone`)
+![Połączenia lokalne](docs/images/preview_transfer_files_polaczenia.png)
+![Połączenia zablokowane zdalnie](docs/images/preview_transfer_files_polaczenia_restricted.png)
