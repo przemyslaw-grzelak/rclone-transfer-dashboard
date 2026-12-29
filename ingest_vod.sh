@@ -7,10 +7,13 @@ RCLONE_BIN="/usr/local/bin/rclone"
 BASE_DIR="$HOME/ingest_vod"
 JOBS_FILE="$BASE_DIR/jobs.conf"
 SETTINGS_FILE="$BASE_DIR/settings.conf"
+PAUSES_FILE="$BASE_DIR/job_pauses.json"
 HISTORY_FILE="$BASE_DIR/history.log"
 ERR_LOG="$BASE_DIR/ingest.err"
 OUT_LOG="$BASE_DIR/ingest.log"
 SETTLE_DELAY=30
+SETTLE_DELAY_SMALL=3
+SMALL_FILE_BYTES=104857600  # 100 MB
 
 # Domyślne ustawienia (nadpisywane przez settings.conf)
 MAX_PARALLEL_JOBS=2
@@ -19,6 +22,29 @@ TPSLIMIT=1
 TPSLIMIT_BURST=1
 TRANSFERS=1
 CHECKERS=1
+
+is_job_paused() {
+  [[ -f "$PAUSES_FILE" ]] || return 1
+  local key="$1"
+  python3 - "$PAUSES_FILE" "$key" <<'PYEOF'
+import json, sys, time
+path, key = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        sys.exit(1)
+    entry = data.get(key)
+    if not isinstance(entry, dict):
+        sys.exit(1)
+    until = int(entry.get("until", -1))
+    if until == 0 or until > int(time.time()):
+        sys.exit(0)
+    sys.exit(1)
+except Exception:
+    sys.exit(1)
+PYEOF
+}
 
 load_settings() {
   [[ -f "$SETTINGS_FILE" ]] || return 0
@@ -118,9 +144,13 @@ process_job() {
     fi
     : > "$progress_log"
 
-    if (( SETTLE_DELAY > 0 )); then
-      sleep "$SETTLE_DELAY"
-    fi
+  local active_settle="$SETTLE_DELAY"
+  if [[ "$fsize" =~ ^[0-9]+$ ]] && (( fsize < SMALL_FILE_BYTES )); then
+    active_settle="$SETTLE_DELAY_SMALL"
+  fi
+  if (( active_settle > 0 )); then
+    sleep "$active_settle"
+  fi
 
     if ! "$RCLONE_BIN" moveto "${dst_remote}:${dest_temp}/${dst_name}" "${dst_remote}:${dest_final}/${dst_name}" 2>>"$ERR_LOG"; then
       alert_fail "Błąd przenoszenia (moveto) pliku $dst_name z ${dest_temp} do ${dest_final} na ${dst_remote}."
@@ -141,16 +171,31 @@ if [[ ! -f "$JOBS_FILE" ]]; then
   exit 1
 fi
 
-typeset -a PIDS
+typeset -a PIDS REMOTE_KEYS
+typeset -A REMOTE_JOBS
 PIDS=()
+REMOTE_KEYS=()
+REMOTE_JOBS=()
 
 while IFS='|' read -r src_remote dst_remote dest_temp dest_final mask mode exclude; do
   [[ -z "$src_remote" || "$src_remote" == \#* ]] && continue
-
+  job_key="${src_remote}|${dst_remote}|${dest_temp}|${dest_final}|${mask}"
+  if is_job_paused "$job_key"; then
+    continue
+  fi
   remote_key="$(get_remote_key "$src_remote")"
+  if [[ -z "${REMOTE_JOBS[$remote_key]:-}" ]]; then
+    REMOTE_KEYS+=("$remote_key")
+    REMOTE_JOBS[$remote_key]="${src_remote}|${dst_remote}|${dest_temp}|${dest_final}|${mask}|${mode:-flat}|${exclude:-}"
+  else
+    REMOTE_JOBS[$remote_key]+=$'\n'"${src_remote}|${dst_remote}|${dest_temp}|${dest_final}|${mask}|${mode:-flat}|${exclude:-}"
+  fi
+done < "$JOBS_FILE"
+
+for remote_key in "${REMOTE_KEYS[@]}"; do
   remote_lock="/tmp/ingest_vod_remote_${remote_key}.lock"
 
-  # Blokada per serwer źródłowy: maks. 1 zadanie na dany remote
+  # Blokada per serwer źródłowy: maks. 1 worker na dany remote
   if ! mkdir "$remote_lock" 2>/dev/null; then
     continue
   fi
@@ -171,12 +216,20 @@ while IFS='|' read -r src_remote dst_remote dest_temp dest_final mask mode exclu
   fi
 
   progress_log="$BASE_DIR/progress_${remote_key}.log"
+  job_batch="${REMOTE_JOBS[$remote_key]}"
   (
     trap 'rmdir "$remote_lock" "$slot_lock" 2>/dev/null; : > "$progress_log" 2>/dev/null' EXIT
-    process_job "$src_remote" "$dst_remote" "$dest_temp" "$dest_final" "$mask" "${mode:-flat}" "${exclude:-}" "$progress_log" || true
+    while IFS='|' read -r src_remote dst_remote dest_temp dest_final mask mode exclude; do
+      [[ -z "$src_remote" ]] && continue
+      job_key="${src_remote}|${dst_remote}|${dest_temp}|${dest_final}|${mask}"
+      if is_job_paused "$job_key"; then
+        continue
+      fi
+      process_job "$src_remote" "$dst_remote" "$dest_temp" "$dest_final" "$mask" "${mode:-flat}" "${exclude:-}" "$progress_log" || true
+    done <<< "$job_batch"
   ) &
   PIDS+=($!)
-done < "$JOBS_FILE"
+done
 
 if (( ${#PIDS[@]} > 0 )); then
   wait "${PIDS[@]}"

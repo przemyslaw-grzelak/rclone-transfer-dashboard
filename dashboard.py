@@ -20,6 +20,8 @@ BASE_DIR = Path.home() / "ingest_vod"
 BACKUP_DIR = BASE_DIR / "backups"
 JOBS_FILE = BASE_DIR / "jobs.conf"
 SETTINGS_FILE = BASE_DIR / "settings.conf"
+PAUSES_FILE = BASE_DIR / "job_pauses.json"
+PRESETS_FILE = BASE_DIR / "presets.json"
 HISTORY_FILE = BASE_DIR / "history.log"
 PROGRESS_LOG = BASE_DIR / "progress.log"
 OUT_LOG = BASE_DIR / "ingest.log"
@@ -275,6 +277,17 @@ def has_active_locks() -> bool:
     return any(tmp.glob("ingest_vod_remote_*.lock")) or any(tmp.glob("ingest_vod_slot_*.lock"))
 
 
+def get_active_processes(pattern: str) -> List[str]:
+    try:
+        res = subprocess.run(
+            ["pgrep", "-fl", pattern],
+            capture_output=True, text=True, timeout=3, shell=False, check=False,
+        )
+        return [l for l in res.stdout.strip().splitlines() if l.strip()]
+    except Exception:
+        return []
+
+
 def get_active_transfers() -> List[str]:
     try:
         res = subprocess.run(
@@ -369,7 +382,7 @@ def wrap_page(
   <title>{html.escape(title)} — Ingest VOD</title>
   <style>
     body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:#0f172a; color:#e5e7eb; margin:0; padding:24px; }}
-    .wrap {{ max-width:1120px; margin:0 auto; }}
+    .wrap {{ width:min(96vw, 1520px); max-width:1520px; margin:0 auto; }}
     h1 {{ margin:0 0 4px 0; font-size:24px; }}
     .sub {{ color:#94a3b8; font-size:13px; margin-bottom:16px; }}
     .nav {{ display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:18px; border-bottom:1px solid #1e293b; padding-bottom:10px; }}
@@ -384,11 +397,19 @@ def wrap_page(
     .badge {{ display:inline-block; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; }}
     .running {{ background:#2563eb; color:#fff; }}
     .idle {{ background:#16a34a; color:#fff; }}
+    .paused {{ background:#b45309; color:#fff; font-size:11px; padding:2px 7px; }}
+    .row-paused {{ opacity:0.65; }}
+    .pause-select {{ width:auto; padding:4px 6px; font-size:12px; margin-right:3px; }}
     .bar {{ background:#1f2937; border-radius:8px; height:12px; overflow:hidden; margin:8px 0; }}
     .fill {{ background:linear-gradient(90deg, #2563eb, #22c55e); height:100%; }}
+    .table-wrap {{ width:100%; overflow-x:auto; }}
     table {{ width:100%; border-collapse:collapse; font-size:13px; }}
     th, td {{ text-align:left; padding:8px; border-bottom:1px solid #1f2937; vertical-align:top; }}
-    th {{ color:#94a3b8; font-weight:600; }}
+    th {{ color:#94a3b8; font-weight:600; white-space:nowrap; }}
+    .jobs-table td {{ overflow-wrap:anywhere; word-break:break-word; }}
+    .jobs-table td:nth-child(5),
+    .jobs-table td:nth-child(6),
+    .jobs-table td:nth-child(8) {{ white-space:nowrap; overflow-wrap:normal; word-break:normal; }}
     pre {{ background:#0b1220; border:1px solid #1f2937; border-radius:8px; padding:12px; overflow-x:auto; font-size:12px; margin:0; }}
     input, select {{ background:#0b1220; color:#e5e7eb; border:1px solid #334155; border-radius:6px; padding:7px 9px; font-size:13px; width:100%; box-sizing:border-box; }}
     .form-grid {{ display:grid; grid-template-columns:repeat(2, 1fr); gap:10px; margin-bottom:10px; }}
@@ -400,12 +421,20 @@ def wrap_page(
     .ok-box {{ background:#052e16; border:1px solid #16a34a; color:#86efac; }}
     .err-box {{ background:#450a0a; border:1px solid #dc2626; color:#fca5a5; }}
     .muted {{ color:#94a3b8; font-size:12px; }}
+    .preset-row {{ display:flex; flex-wrap:wrap; gap:5px; margin-top:6px; }}
+    .preset-chip {{ display:inline-flex; align-items:center; background:#1e293b; border:1px solid #334155; border-radius:6px; overflow:hidden; }}
+    .preset-chip:hover {{ border-color:#60a5fa; }}
+    .preset-btn {{ background:transparent; color:#cbd5e1; border:none; padding:2px 6px 2px 7px; font-size:11px; cursor:pointer; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }}
+    .preset-btn:hover {{ background:#334155; color:#fff; }}
+    .preset-x {{ background:transparent; color:#94a3b8; border:none; border-left:1px solid #334155; padding:2px 5px; font-size:12px; line-height:1; cursor:pointer; }}
+    .preset-x:hover {{ background:#991b1b; color:#fff; }}
+    .preset-clear {{ background:#1e293b; border:1px solid #334155; border-radius:6px; padding:2px 7px; }}
     @media (max-width:800px) {{ .grid, .form-grid {{ grid-template-columns:1fr; }} }}
   </style>
 </head>
 <body>
   <div class="wrap">
-    <h1>Ingest VOD — Dashboard</h1>
+    <h1>Transfer Dashboard</h1>
     <div class="sub">Ostatnia aktualizacja: {now_str}</div>
     {nav_html(active_tab, logged_in, csrf)}
     {flash}
@@ -444,8 +473,19 @@ def build_status_page(logged_in: bool, csrf: str, msg: str, err: str) -> bytes:
         cmd_text = html.escape("\n".join(active_cmds))
         status_detail = "".join(parts) + f'<pre style="margin-top:8px;">{cmd_text}</pre>'
     elif locked:
-        status_badge = '<span class="badge running">SKANOWANIE / PRZENOSZENIE</span>'
-        status_detail = "Skrypt sprawdza FTP lub wykonuje moveto."
+        moveto_cmds = get_active_processes("rclone moveto")
+        lsf_cmds = get_active_processes("rclone lsf")
+        if moveto_cmds:
+            status_badge = '<span class="badge running">PRZENOSZENIE</span>'
+            cmd_text = html.escape("\n".join(moveto_cmds))
+            status_detail = "Przenoszenie pliku z katalogu temp do katalogu docelowego (moveto)." + f'<pre style="margin-top:8px;">{cmd_text}</pre>'
+        elif lsf_cmds:
+            status_badge = '<span class="badge running">SKANOWANIE</span>'
+            cmd_text = html.escape("\n".join(lsf_cmds))
+            status_detail = "Skrypt sprawdza źródło w poszukiwaniu nowych plików (rclone lsf)." + f'<pre style="margin-top:8px;">{cmd_text}</pre>'
+        else:
+            status_badge = '<span class="badge running">OCZEKIWANIE (SETTLE)</span>'
+            status_detail = "Blokada aktywna — trwa pauza SETTLE_DELAY lub przygotowanie kolejnego zadania."
     else:
         status_badge = '<span class="badge idle">OCZEKUJE (CYKL CO 5 MIN)</span>'
         status_detail = (
@@ -453,11 +493,17 @@ def build_status_page(logged_in: bool, csrf: str, msg: str, err: str) -> bytes:
             f'Limiter TPS: {lim_state} ({html.escape(cfg["TPSLIMIT"])}/{html.escape(cfg["TPSLIMIT_BURST"])})'
         )
 
-    jobs_rows = "".join(
-        f"<tr><td>{html.escape(j[0])}</td><td>{html.escape(j[1] + ':' + j[3])}</td>"
-        f"<td>{html.escape(j[4])}</td><td>{html.escape(j[5])}</td></tr>"
-        for j in jobs
-    ) or '<tr><td colspan="4">Brak aktywnych zadań w jobs.conf</td></tr>'
+    _pauses = read_pauses()
+    _jobs_tr = []
+    for j in jobs:
+        _plabel = get_pause_label(j, _pauses)
+        _badge = f' <span class="badge paused">PAUZA ({html.escape(_plabel)})</span>' if _plabel else ""
+        _cls = ' class="row-paused"' if _plabel else ""
+        _jobs_tr.append(
+            f"<tr{_cls}><td>{html.escape(j[0])}{_badge}</td><td>{html.escape(j[1] + ':' + j[3])}</td>"
+            f"<td>{html.escape(j[4])}</td><td>{html.escape(j[5])}</td></tr>"
+        )
+    jobs_rows = "".join(_jobs_tr) or '<tr><td colspan="4">Brak aktywnych zadań w jobs.conf</td></tr>'
 
     log_html = "\n".join(html.escape(l) for l in log_lines) or "(brak wpisów)"
     err_html = "\n".join(html.escape(l) for l in err_lines)
@@ -514,13 +560,106 @@ def build_login_page(err: str = "") -> bytes:
     return wrap_page("Logowanie", body, "status", False, "", "", err, auto_refresh=False)
 
 
+_SAFE_REMOTE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$")
+
+
+def _split_src_remote(raw: str) -> Tuple[str, str]:
+    s = (raw or "").strip()
+    if ":" in s:
+        base, sub = s.split(":", 1)
+        return base.strip(), sub.strip().strip("/")
+    return s, ""
+
+
+def _build_src_remote(
+    src_base_raw: str,
+    src_sub_raw: str,
+    known_remotes: set,
+    allowed_existing: str = "",
+) -> str:
+    src_base = clean_field(src_base_raw, 32)
+    src_sub = clean_field(src_sub_raw, 220).strip("/")
+    if not src_base or not _SAFE_REMOTE_RE.match(src_base):
+        raise ValueError("Wybierz prawidłowy remote źródłowy z listy rclone.")
+    if src_base not in known_remotes and src_base != allowed_existing:
+        raise ValueError("Wybrany remote źródłowy nie istnieje w konfiguracji rclone.")
+    if src_sub:
+        if (
+            src_sub.startswith("-")
+            or ":" in src_sub
+            or "\\" in src_sub
+            or ".." in src_sub.split("/")
+        ):
+            raise ValueError("Podkatalog źródła zawiera niedozwoloną ścieżkę (.., :, \\ lub wiodący -).")
+    return f"{src_base}:{src_sub}"
+
+
+def _validate_dst_remote(
+    dst_raw: str,
+    known_remotes: set,
+    allowed_existing: str = "",
+) -> str:
+    dst = clean_field(dst_raw, 32)
+    if not dst or not _SAFE_REMOTE_RE.match(dst):
+        raise ValueError("Wybierz prawidłowy dst_remote z listy rclone.")
+    if dst not in known_remotes and dst != allowed_existing:
+        raise ValueError("Wybrany dst_remote nie istnieje w konfiguracji rclone.")
+    return dst
+
+
+def _build_remote_select(
+    field_name: str,
+    remotes: List[Dict[str, str]],
+    current_val: str,
+    include_empty: bool = False,
+) -> str:
+    names = [str(r["name"]) for r in remotes if isinstance(r, dict) and r.get("name")]
+    opts = []
+    if include_empty:
+        opts.append('<option value="">-- wybierz remote --</option>')
+    matched = False
+    for name in names:
+        sel = " selected" if name == current_val else ""
+        if sel:
+            matched = True
+        opts.append(f'<option value="{html.escape(name)}"{sel}>{html.escape(name)}</option>')
+    if current_val and not matched:
+        opts.append(
+            f'<option value="{html.escape(current_val)}" selected>{html.escape(current_val)} (spoza listy)</option>'
+        )
+    return f'<select name="{html.escape(field_name)}" required>{"".join(opts)}</select>'
+
+
 def build_jobs_page(csrf: str, msg: str = "", err: str = "") -> bytes:
     jobs = read_jobs()
+    remotes = get_rclone_remotes()
+    _pauses = read_pauses()
     rows = ""
     for idx, j in enumerate(jobs):
+        _plabel = get_pause_label(j, _pauses)
+        _row_cls = ' class="row-paused"' if _plabel else ""
+        _pause_badge = f' <span class="badge paused">PAUZA {html.escape(_plabel)}</span>' if _plabel else ""
+        if _plabel:
+            _pause_ctrl = (
+                f'<form method="post" action="/jobs/resume" style="display:inline;margin-right:4px;">'
+                f'<input type="hidden" name="csrf" value="{html.escape(csrf)}">'
+                f'<input type="hidden" name="index" value="{idx}">'
+                f'<button class="btn-secondary" type="submit" style="border-color:#16a34a;color:#86efac;">Wznów</button></form>'
+            )
+        else:
+            _pause_ctrl = (
+                f'<form method="post" action="/jobs/pause" style="display:inline;margin-right:4px;">'
+                f'<input type="hidden" name="csrf" value="{html.escape(csrf)}">'
+                f'<input type="hidden" name="index" value="{idx}">'
+                f'<select name="minutes" class="pause-select" title="Czas pauzy">'
+                f'<option value="30">30m</option><option value="60" selected>1h</option>'
+                f'<option value="180">3h</option><option value="720">12h</option>'
+                f'<option value="1440">24h</option><option value="0">&infin;</option></select>'
+                f'<button class="btn-secondary" type="submit">Pauza</button></form>'
+            )
         rows += f"""
-        <tr>
-          <td>{html.escape(j[0])}</td>
+        <tr{_row_cls}>
+          <td>{html.escape(j[0])}{_pause_badge}</td>
           <td>{html.escape(j[1])}</td>
           <td>{html.escape(j[2])}</td>
           <td>{html.escape(j[3])}</td>
@@ -528,7 +667,7 @@ def build_jobs_page(csrf: str, msg: str = "", err: str = "") -> bytes:
           <td>{html.escape(j[5])}</td>
           <td>{html.escape(j[6])}</td>
           <td style="white-space:nowrap;">
-            <a class="btn-secondary" href="/jobs/edit?index={idx}" style="margin-right:4px;">Edytuj</a>
+            {_pause_ctrl}<a class="btn-secondary" href="/jobs/edit?index={idx}" style="margin-right:4px;">Edytuj</a>
             <form method="post" action="/jobs/delete" style="display:inline;">
               <input type="hidden" name="csrf" value="{html.escape(csrf)}">
               <input type="hidden" name="index" value="{idx}">
@@ -540,32 +679,38 @@ def build_jobs_page(csrf: str, msg: str = "", err: str = "") -> bytes:
         rows = '<tr><td colspan="8">Brak zadań.</td></tr>'
 
     mode_opts = "".join(f'<option value="{m}">{m}</option>' for m in ALLOWED_MODES)
+    _presets = read_presets()
+    mask_presets_html = render_preset_row("mask", _presets["mask"], csrf, include_clear=False)
+    excl_presets_html = render_preset_row("exclude", _presets["exclude"], csrf, include_clear=True)
     body = f"""
     <div class="card">
       <div class="label">Istniejące zadania (jobs.conf)</div>
       <p class="muted">Uwaga: zmiana katalogu docelowego w jobs.conf wymaga zaktualizowania wpisów w history.log, inaczej starsze pliki zostaną pobrane ponownie.</p>
-      <table>
+      <div class="table-wrap"><table class="jobs-table">
         <thead><tr><th>Źródło</th><th>dst_remote</th><th>Katalog temp</th><th>Katalog docelowy</th><th>Maska</th><th>Tryb</th><th>Wyklucz</th><th>Akcja</th></tr></thead>
         <tbody>{rows}</tbody>
-      </table>
+      </table></div>
     </div>
     <div class="card">
       <div class="label">Dodaj nowe zadanie</div>
       <form method="post" action="/jobs/add">
         <input type="hidden" name="csrf" value="{html.escape(csrf)}">
         <div class="form-grid">
-          <div><label class="muted">Źródło (np. src_ftp:)</label><input name="src_remote" required></div>
-          <div><label class="muted">dst_remote (np. dst_remote)</label><input name="dst_remote" required></div>
-          <div><label class="muted">Katalog temp</label><input name="dest_temp" required></div>
-          <div><label class="muted">Katalog docelowy</label><input name="dest_final" required></div>
-          <div><label class="muted">Maska (np. *.{{tar,TAR}})</label><input name="mask" required></div>
+          <div><label class="muted">Źródło (remote rclone)</label>{_build_remote_select("src_remote_base", remotes, "", include_empty=True)}</div>
+          <div><label class="muted">Podkatalog źródła (opcjonalnie)</label><input id="src_subpath_input" name="src_subpath" list="src_subpath_list" placeholder="np. incoming" autocomplete="off"><datalist id="src_subpath_list"></datalist><div id="src_subpath_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">dst_remote</label>{_build_remote_select("dst_remote", remotes, "", include_empty=True)}</div>
+          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" placeholder="np. H/Agata/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" placeholder="np. H/Agata/history" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Maska (np. *.{{tar,TAR}})</label><input name="mask" required>{mask_presets_html}</div>
           <div><label class="muted">Tryb</label><select name="mode">{mode_opts}</select></div>
-          <div><label class="muted">Wyklucz (opcjonalnie, np. t_4k/**)</label><input name="exclude"></div>
+          <div><label class="muted">Wyklucz (opcjonalnie, np. t_4k/**)</label><input name="exclude">{excl_presets_html}</div>
         </div>
+        <div style="margin:12px 0;"><label class="muted">Zakres pobierania</label><select name="sync_scope"><option value="all">Pobieraj wszystkie</option><option value="from_now">Pobieraj od teraz (pomiń obecne pliki)</option></select></div>
         <button class="btn" type="submit">Dodaj zadanie</button>
       </form>
     </div>
     """
+    body += '<script src="/jobs.js" defer></script>'
     return wrap_page("Zadania", body, "jobs", True, csrf, msg, err, auto_refresh=False)
 
 
@@ -574,10 +719,15 @@ def build_job_edit_page(index: int, csrf: str, msg: str = "", err: str = "") -> 
     if index < 0 or index >= len(jobs):
         return wrap_page("Błąd", '<div class="card"><p>Nieprawidłowy indeks zadania.</p><a class="btn-secondary" href="/jobs">Wróć</a></div>', "jobs", True, csrf)
     j = jobs[index]
+    remotes = get_rclone_remotes()
+    src_base, src_sub = _split_src_remote(j[0])
     mode_opts = "".join(
         f'<option value="{m}" {"selected" if j[5] == m else ""}>{m}</option>'
         for m in ALLOWED_MODES
     )
+    _presets = read_presets()
+    mask_presets_html = render_preset_row("mask", _presets["mask"], csrf, include_clear=False)
+    excl_presets_html = render_preset_row("exclude", _presets["exclude"], csrf, include_clear=True)
     body = f"""
     <div class="card">
       <div class="label">Edycja zadania #{index + 1}</div>
@@ -585,13 +735,14 @@ def build_job_edit_page(index: int, csrf: str, msg: str = "", err: str = "") -> 
         <input type="hidden" name="csrf" value="{html.escape(csrf)}">
         <input type="hidden" name="index" value="{index}">
         <div class="form-grid">
-          <div><label class="muted">Źródło (np. src_ftp:)</label><input name="src_remote" value="{html.escape(j[0])}" required></div>
-          <div><label class="muted">dst_remote (np. dst_remote)</label><input name="dst_remote" value="{html.escape(j[1])}" required></div>
-          <div><label class="muted">Katalog temp</label><input name="dest_temp" value="{html.escape(j[2])}" required></div>
-          <div><label class="muted">Katalog docelowy</label><input name="dest_final" value="{html.escape(j[3])}" required></div>
-          <div><label class="muted">Maska</label><input name="mask" value="{html.escape(j[4])}" required></div>
+          <div><label class="muted">Źródło (remote rclone)</label>{_build_remote_select("src_remote_base", remotes, src_base, include_empty=False)}</div>
+          <div><label class="muted">Podkatalog źródła (opcjonalnie)</label><input id="src_subpath_input" name="src_subpath" list="src_subpath_list" value="{html.escape(src_sub)}" placeholder="np. incoming" autocomplete="off"><datalist id="src_subpath_list"></datalist><div id="src_subpath_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">dst_remote</label>{_build_remote_select("dst_remote", remotes, j[1], include_empty=False)}</div>
+          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" value="{html.escape(j[2])}" placeholder="np. H/Agata/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" value="{html.escape(j[3])}" placeholder="np. H/Agata/history" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Maska</label><input name="mask" value="{html.escape(j[4])}" required>{mask_presets_html}</div>
           <div><label class="muted">Tryb</label><select name="mode">{mode_opts}</select></div>
-          <div><label class="muted">Wyklucz (opcjonalnie)</label><input name="exclude" value="{html.escape(j[6])}"></div>
+          <div><label class="muted">Wyklucz (opcjonalnie)</label><input name="exclude" value="{html.escape(j[6])}">{excl_presets_html}</div>
         </div>
         <div style="margin:12px 0;">
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;">
@@ -599,11 +750,13 @@ def build_job_edit_page(index: int, csrf: str, msg: str = "", err: str = "") -> 
             <span>Zaktualizuj też wpisy w <code>history.log</code> (jeśli zmienił się katalog docelowy — zapobiega ponownemu pobraniu starych plików)</span>
           </label>
         </div>
+        <div style="margin:12px 0;"><label class="muted">Zakres pobierania</label><select name="sync_scope"><option value="all">Pobieraj wszystkie (bez zmian w historii)</option><option value="from_now">Pobieraj od teraz (dopisz obecne pliki do pominięcia)</option></select></div>
         <button class="btn" type="submit">Zapisz zmiany</button>
         <a class="btn-secondary" href="/jobs" style="margin-left:8px;">Anuluj</a>
       </form>
     </div>
     """
+    body += '<script src="/jobs.js" defer></script>'
     return wrap_page("Edycja zadania", body, "jobs", True, csrf, msg, err, auto_refresh=False)
 
 
@@ -628,11 +781,7 @@ def build_remotes_page(csrf: str, msg: str = "", err: str = "") -> bytes:
               <input type="hidden" name="name" value="{rname}">
               <button class="btn-secondary" type="submit">Testuj</button>
             </form>
-            <form method="post" action="/remotes/delete" style="display:inline;">
-              <input type="hidden" name="csrf" value="{html.escape(csrf)}">
-              <input type="hidden" name="name" value="{rname}">
-              <button class="btn-danger" type="submit">Usuń</button>
-            </form>
+            <a class="btn-danger" href="/remotes/confirm-delete?name={quote(r['name'])}" style="text-decoration:none;display:inline-block;">Usuń</a>
           </td>
         </tr>"""
     if not rows:
@@ -726,6 +875,377 @@ def build_settings_page(csrf: str, msg: str = "", err: str = "") -> bytes:
     </div>
     """
     return wrap_page("Limity", body, "settings", True, csrf, msg, err, auto_refresh=False)
+
+
+JOBS_JS_PAYLOAD = """(function(){
+  function bindRemoteDirAutocomplete(selName, inpId, listId, statusId) {
+    var sel = document.querySelector('select[name="' + selName + '"]');
+    var inp = document.getElementById(inpId);
+    var list = document.getElementById(listId);
+    var status = document.getElementById(statusId);
+    if (!sel || !inp || !list) return;
+    var reqSeq = 0;
+
+    function setStatus(text) {
+      if (status) status.textContent = text;
+    }
+
+    function clearList() {
+      while (list.firstChild) list.removeChild(list.firstChild);
+    }
+
+    function loadDirs(subpath) {
+      var remote = (sel.value || '').trim();
+      clearList();
+      if (!remote) {
+        setStatus('');
+        return;
+      }
+      var seq = ++reqSeq;
+      var prefix = subpath ? subpath.replace(/\/+$/, '').replace(/^\/+/, '') : '';
+      var url = '/api/remote-dirs?remote=' + encodeURIComponent(remote);
+      if (prefix) url += '&path=' + encodeURIComponent(prefix);
+      setStatus('Ładowanie katalogów…');
+      fetch(url, { credentials: 'same-origin' })
+        .then(function(r) {
+          return r.json().then(function(data) { return { ok: r.ok, data: data }; });
+        })
+        .then(function(res) {
+          if (seq !== reqSeq) return;
+          if (!res.ok) {
+            setStatus((res.data && res.data.error) || 'Nie udało się pobrać listy katalogów.');
+            return;
+          }
+          var dirs = (res.data && res.data.dirs) || [];
+          dirs.forEach(function(d) {
+            var opt = document.createElement('option');
+            opt.value = prefix ? (prefix + '/' + d) : d;
+            list.appendChild(opt);
+          });
+          setStatus(dirs.length ? ('Podpowiedzi katalogów: ' + dirs.length) : 'Brak podkatalogów.');
+        })
+        .catch(function() {
+          if (seq !== reqSeq) return;
+          setStatus('Błąd pobierania listy katalogów.');
+        });
+    }
+
+    var lastPrefix = '';
+    sel.addEventListener('change', function() {
+      inp.value = '';
+      lastPrefix = '';
+      loadDirs('');
+    });
+
+    inp.addEventListener('input', function() {
+      var val = inp.value || '';
+      var slash = val.lastIndexOf('/');
+      var prefix = slash >= 0 ? val.slice(0, slash) : '';
+      if (prefix !== lastPrefix) {
+        lastPrefix = prefix;
+        loadDirs(prefix);
+      }
+    });
+
+    var initVal = inp.value || '';
+    var initSlash = initVal.lastIndexOf('/');
+    lastPrefix = initSlash >= 0 ? initVal.slice(0, initSlash) : '';
+    if (sel.value) loadDirs(lastPrefix);
+  }
+
+  bindRemoteDirAutocomplete('src_remote_base', 'src_subpath_input', 'src_subpath_list', 'src_subpath_status');
+  bindRemoteDirAutocomplete('dst_remote', 'dest_temp_input', 'dest_temp_list', 'dest_temp_status');
+  bindRemoteDirAutocomplete('dst_remote', 'dest_final_input', 'dest_final_list', 'dest_final_status');
+
+  document.querySelectorAll('[data-fill-target]').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      var target = btn.getAttribute('data-fill-target');
+      var val = btn.getAttribute('data-fill-value') || '';
+      var inp = document.querySelector('input[name="' + target + '"]');
+      if (inp) {
+        inp.value = val;
+        inp.focus();
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-del-preset]').forEach(function(btn) {
+    btn.addEventListener('click', function(ev) {
+      ev.stopPropagation();
+      var row = btn.closest('.preset-row');
+      var csrf = row ? (row.getAttribute('data-csrf') || '') : '';
+      var kind = btn.getAttribute('data-del-preset') || '';
+      var val = btn.getAttribute('data-del-value') || '';
+      if (!csrf || !kind || !val) return;
+      btn.disabled = true;
+      var params = new URLSearchParams();
+      params.set('csrf', csrf);
+      params.set('kind', kind);
+      params.set('value', val);
+      fetch('/api/presets/delete', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+      })
+        .then(function(r) {
+          if (r.ok) {
+            var chip = btn.closest('.preset-chip');
+            if (chip) chip.remove();
+          } else {
+            btn.disabled = false;
+          }
+        })
+        .catch(function() {
+          btn.disabled = false;
+        });
+    });
+  });
+})();
+""".encode("utf-8")
+
+def seed_history_for_job(src_remote: str, dest_final: str, mask: str, mode: str, exclude: str) -> int:
+    """Dopisuje obecne pliki ze źródła do history.log, aby nie były pobierane."""
+    remote, subpath = _split_src_remote(src_remote)
+    if not REMOTE_NAME_RE.match(remote):
+        raise ValueError("Nieprawidłowa nazwa remote źródłowego.")
+    if mode not in ALLOWED_MODES:
+        raise ValueError("Niedozwolony tryb.")
+    cmd = [
+        "/usr/bin/sudo", "-n", "/usr/local/libexec/ingest_rclone_lsf",
+        remote, subpath, mask, mode, exclude,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, shell=False, check=False)
+    if res.returncode != 0:
+        raise ValueError(f"Nie udało się pobrać listy plików do pominięcia (rc={res.returncode}).")
+
+    existing_lines = (
+        HISTORY_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+        if HISTORY_FILE.exists()
+        else []
+    )
+    existing_set = set(existing_lines)
+    added = 0
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        entry = f"{src_remote}|{dest_final}|{line}"
+        if entry not in existing_set:
+            existing_lines.append(entry)
+            existing_set.add(entry)
+            added += 1
+
+    if added > 0:
+        backup_file(HISTORY_FILE)
+        tmp_h = HISTORY_FILE.with_suffix(".log.tmp_seed")
+        try:
+            tmp_h.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
+            os.chmod(tmp_h, 0o600)
+            os.replace(tmp_h, HISTORY_FILE)
+        except Exception:
+            if tmp_h.exists():
+                tmp_h.unlink()
+            raise
+    return added
+
+
+def build_remote_delete_confirm_page(name: str, csrf: str) -> bytes:
+    remotes = {r["name"]: r for r in get_rclone_remotes()}
+    r = remotes.get(name)
+    if not r:
+        return wrap_page(
+            "Błąd",
+            '<div class="card"><p>Nie znaleziono takiego połączenia.</p><a class="btn-secondary" href="/remotes">Wróć</a></div>',
+            "remotes",
+            True,
+            csrf,
+        )
+    rname = html.escape(r["name"])
+    used_in = []
+    for idx, j in enumerate(read_jobs(), start=1):
+        src_base = j[0].split(":", 1)[0].strip()
+        if src_base == name or j[1].strip() == name:
+            used_in.append(f"<li>Zadanie #{idx}: <code>{html.escape(j[0])}</code> &rarr; <code>{html.escape(j[1])}:{html.escape(j[3])}</code></li>")
+    warn_html = ""
+    if used_in:
+        warn_html = (
+            '<div class="flash err-box" style="margin:14px 0;">'
+            '<strong>Uwaga: to połączenie jest używane w jobs.conf:</strong>'
+            '<ul style="margin:8px 0 0 18px;">' + "".join(used_in) + '</ul>'
+            '</div>'
+        )
+    body = f"""
+    <div class="card" style="max-width:560px;margin:32px auto;">
+      <div class="label" style="color:#f87171;">Potwierdzenie usunięcia połączenia</div>
+      <p>Czy na pewno chcesz usunąć połączenie rclone <strong>{rname}</strong> ({html.escape(r["type"].upper())}, {html.escape(r["host"])})?</p>
+      {warn_html}
+      <form method="post" action="/remotes/delete" style="margin-top:16px;">
+        <input type="hidden" name="csrf" value="{html.escape(csrf)}">
+        <input type="hidden" name="name" value="{rname}">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-bottom:14px;font-size:13px;">
+          <input type="checkbox" name="confirm_delete" value="1" required style="width:auto;">
+          <span>Potwierdzam, że chcę usunąć połączenie <strong>{rname}</strong> (przed zmianą zostanie zapisany backup rclone.conf).</span>
+        </label>
+        <button class="btn-danger" type="submit">Tak, usuń połączenie</button>
+        <a class="btn-secondary" href="/remotes" style="margin-left:8px;">Anuluj</a>
+      </form>
+    </div>
+    """
+    return wrap_page("Potwierdzenie usunięcia", body, "remotes", True, csrf, auto_refresh=False)
+
+
+DEFAULT_PRESETS = {
+    "mask": [
+        "*.{mxf,MXF}",
+        "*.{tar,TAR}",
+        "*.{ts,TS}",
+        "*.{jpg,JPG}",
+        "*.{jpg,JPG,xml,XML}",
+        "*.{jpg,JPG,xlsx,XLSX}",
+    ],
+    "exclude": ["t_4k/**", "temp/**", "*.tmp"],
+}
+
+
+def read_presets() -> Dict[str, List[str]]:
+    if not PRESETS_FILE.exists():
+        return {"mask": list(DEFAULT_PRESETS["mask"]), "exclude": list(DEFAULT_PRESETS["exclude"])}
+    try:
+        data = json.loads(PRESETS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Invalid presets format")
+        out: Dict[str, List[str]] = {}
+        for k in ("mask", "exclude"):
+            raw = data.get(k, DEFAULT_PRESETS[k])
+            if isinstance(raw, list):
+                out[k] = [str(x).strip() for x in raw if str(x).strip()][:50]
+            else:
+                out[k] = list(DEFAULT_PRESETS[k])
+        return out
+    except Exception:
+        return {"mask": list(DEFAULT_PRESETS["mask"]), "exclude": list(DEFAULT_PRESETS["exclude"])}
+
+
+def save_presets(data: Dict[str, List[str]]) -> None:
+    tmp = PRESETS_FILE.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, PRESETS_FILE)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+
+
+def add_preset(kind: str, value: str) -> None:
+    if kind not in ("mask", "exclude"):
+        return
+    val = value.strip()
+    if not val or len(val) > 128 or any(ch in val for ch in ("|", "\r", "\n", "\x00")):
+        return
+    data = read_presets()
+    items = data.setdefault(kind, [])
+    if val not in items:
+        items.append(val)
+        if len(items) > 50:
+            del items[:-50]
+        save_presets(data)
+
+
+def remove_preset(kind: str, value: str) -> bool:
+    if kind not in ("mask", "exclude"):
+        return False
+    val = value.strip()
+    data = read_presets()
+    items = data.get(kind, [])
+    new_items = [x for x in items if x != val]
+    if len(new_items) == len(items):
+        return False
+    data[kind] = new_items
+    save_presets(data)
+    return True
+
+
+def render_preset_row(kind: str, items: List[str], csrf: str, include_clear: bool = False) -> str:
+    csrf_esc = html.escape(csrf)
+    chips = []
+    for item in items:
+        v = html.escape(item, quote=True)
+        chips.append(
+            f'<span class="preset-chip">'
+            f'<button type="button" class="preset-btn" data-fill-target="{kind}" data-fill-value="{v}">{html.escape(item)}</button>'
+            f'<button type="button" class="preset-x" data-del-preset="{kind}" data-del-value="{v}" title="Usuń z listy" aria-label="Usuń {v}">&times;</button>'
+            f'</span>'
+        )
+    if include_clear:
+        chips.append(
+            f'<button type="button" class="preset-btn preset-clear" data-fill-target="{kind}" data-fill-value="">Wyczyść</button>'
+        )
+    return f'<div class="preset-row" data-csrf="{csrf_esc}">' + "".join(chips) + '</div>'
+
+
+ALLOWED_PAUSE_MINUTES = (0, 15, 30, 60, 180, 720, 1440)
+
+
+def make_job_key(j: List[str]) -> str:
+    return "|".join(j[:5])
+
+
+def read_pauses() -> Dict[str, Dict[str, object]]:
+    if not PAUSES_FILE.exists():
+        return {}
+    try:
+        data = json.loads(PAUSES_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_pauses(data: Dict[str, Dict[str, object]]) -> None:
+    tmp = PAUSES_FILE.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, PAUSES_FILE)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+
+
+def get_pause_label(j: List[str], pauses: Optional[Dict[str, Dict[str, object]]] = None) -> str:
+    data = pauses if pauses is not None else read_pauses()
+    entry = data.get(make_job_key(j))
+    if not isinstance(entry, dict):
+        return ""
+    try:
+        until = int(entry.get("until", -1))
+    except Exception:
+        return ""
+    now = int(time.time())
+    if until == 0:
+        return "do wznowienia"
+    if until > now:
+        return "do " + datetime.fromtimestamp(until).strftime("%d.%m %H:%M")
+    return ""
+
+
+def set_job_pause(j: List[str], minutes: int) -> None:
+    data = read_pauses()
+    key = make_job_key(j)
+    until = 0 if minutes == 0 else int(time.time()) + minutes * 60
+    data[key] = {"until": until}
+    save_pauses(data)
+
+
+def clear_job_pause(j: List[str]) -> None:
+    data = read_pauses()
+    key = make_job_key(j)
+    if key in data:
+        data.pop(key, None)
+        save_pauses(data)
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -830,11 +1350,94 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             self._send_html(build_settings_page(csrf, msg, err))
             return
+        if parsed.path == "/jobs.js":
+            if not logged_in:
+                self.send_response(401)
+                self._security_headers()
+                self.end_headers()
+                return
+            js = JOBS_JS_PAYLOAD
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(js)))
+            self._security_headers()
+            self.end_headers()
+            self.wfile.write(js)
+            return
+        if parsed.path == "/api/remote-dirs":
+            def _send_json(payload, code=200):
+                body_b = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body_b)))
+                self._security_headers()
+                self.end_headers()
+                self.wfile.write(body_b)
+
+            if not logged_in:
+                _send_json({"error": "Brak autoryzacji."}, 401)
+                return
+            remote = qs.get("remote", [""])[0].strip()
+            subpath = qs.get("path", [""])[0].strip().strip("/")
+            if not REMOTE_NAME_RE.match(remote):
+                _send_json({"error": "Nieprawidłowa nazwa remote."}, 400)
+                return
+            known = {r["name"] for r in get_rclone_remotes() if r.get("name")}
+            if remote not in known:
+                _send_json({"error": "Nieznany remote."}, 404)
+                return
+            if subpath:
+                if len(subpath) > 200 or subpath.startswith("-") or ".." in subpath or "\\" in subpath:
+                    _send_json({"error": "Niedozwolona ścieżka."}, 400)
+                    return
+                if not re.match(r"^[A-Za-z0-9_./ -]+$", subpath):
+                    _send_json({"error": "Niedozwolone znaki w ścieżce."}, 400)
+                    return
+            cmd = ["/usr/bin/sudo", "-n", "/usr/local/libexec/ingest_rclone_test", remote]
+            if subpath:
+                cmd.append(subpath)
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=18, shell=False, check=False)
+            except Exception:
+                _send_json({"error": "Przekroczono czas połączenia."}, 504)
+                return
+            if res.returncode != 0:
+                _send_json({"error": f"Nie udało się wylistować katalogów (rc={res.returncode})."}, 502)
+                return
+            dirs = []
+            for line in res.stdout.splitlines():
+                parts = line.strip().split(None, 4)
+                if len(parts) == 5:
+                    dirs.append(parts[4])
+            _send_json({"dirs": sorted(set(dirs))})
+            return
         if parsed.path == "/jobs":
             if not logged_in:
                 self._redirect("/login?err=" + quote("Zaloguj się, aby edytować zadania."))
                 return
             self._send_html(build_jobs_page(csrf, msg, err))
+            return
+        if parsed.path == "/remotes/confirm-delete":
+            if not self._is_local():
+                self._send_html(
+                    wrap_page(
+                        "Dostęp tylko lokalny",
+                        '<div class="card"><p>Konfiguracja rclone jest dostępna wyłącznie lokalnie na serwerze.</p><a class="btn-secondary" href="/">Wróć do Statusu</a></div>',
+                        "remotes",
+                        logged_in,
+                        csrf,
+                    ),
+                    status=403,
+                )
+                return
+            if not logged_in:
+                self._redirect("/login?err=" + quote("Zaloguj się, aby zarządzać połączeniami."))
+                return
+            name = qs.get("name", [""])[0].strip()
+            if not REMOTE_NAME_RE.match(name):
+                self._redirect("/remotes?err=" + quote("Nieprawidłowa nazwa połączenia."))
+                return
+            self._send_html(build_remote_delete_confirm_page(name, csrf))
             return
         if parsed.path == "/remotes/edit":
             if not self._is_local():
@@ -931,6 +1534,28 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._redirect("/", set_cookie="ingest_sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
             return
 
+        if parsed.path == "/api/presets/delete":
+            kind = form.get("kind", "").strip()
+            val = form.get("value", "")
+            if kind not in ("mask", "exclude") or not val.strip():
+                body = json.dumps({"ok": False, "error": "Nieprawidłowe parametry."}).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self._security_headers()
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            removed = remove_preset(kind, val)
+            body = json.dumps({"ok": True, "removed": removed}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self._security_headers()
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if parsed.path == "/clear-errors":
             size = ERR_LOG.stat().st_size if ERR_LOG.exists() else 0
             ERR_OFFSET_FILE.write_text(str(size), encoding="utf-8")
@@ -955,9 +1580,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 mode = form.get("mode", "flat")
                 if mode not in ALLOWED_MODES:
                     raise ValueError("Niedozwolony tryb.")
+                known_remotes = {r["name"] for r in get_rclone_remotes() if r.get("name")}
+                src_val = _build_src_remote(form.get("src_remote_base", ""), form.get("src_subpath", ""), known_remotes)
+                dst_val = _validate_dst_remote(form.get("dst_remote", ""), known_remotes)
                 row = [
-                    clean_field(form.get("src_remote", "")),
-                    clean_field(form.get("dst_remote", "")),
+                    src_val,
+                    dst_val,
                     clean_field(form.get("dest_temp", "")),
                     clean_field(form.get("dest_final", "")),
                     clean_field(form.get("mask", "")),
@@ -969,7 +1597,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 jobs = read_jobs()
                 jobs.append(row)
                 save_jobs(jobs)
-                self._redirect("/jobs?msg=" + quote("Dodano zadanie do jobs.conf."))
+                add_preset("mask", row[4])
+                if row[6]:
+                    add_preset("exclude", row[6])
+                note = "Dodano zadanie do jobs.conf."
+                if form.get("sync_scope") == "from_now":
+                    seeded = seed_history_for_job(row[0], row[3], row[4], row[5], row[6])
+                    note += f" (pominięto {seeded} obecnych plików)"
+                self._redirect("/jobs?msg=" + quote(note))
             except Exception as e:
                 self._redirect("/jobs?err=" + quote(str(e)))
             return
@@ -984,9 +1619,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 mode = form.get("mode", "flat")
                 if mode not in ALLOWED_MODES:
                     raise ValueError("Niedozwolony tryb.")
+                known_remotes = {r["name"] for r in get_rclone_remotes() if r.get("name")}
+                old_src_base, _ = _split_src_remote(old_row[0])
+                src_val = _build_src_remote(form.get("src_remote_base", ""), form.get("src_subpath", ""), known_remotes, allowed_existing=old_src_base)
+                dst_val = _validate_dst_remote(form.get("dst_remote", ""), known_remotes, allowed_existing=old_row[1])
                 new_row = [
-                    clean_field(form.get("src_remote", "")),
-                    clean_field(form.get("dst_remote", "")),
+                    src_val,
+                    dst_val,
                     clean_field(form.get("dest_temp", "")),
                     clean_field(form.get("dest_final", "")),
                     clean_field(form.get("mask", "")),
@@ -998,6 +1637,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
                 jobs[idx] = new_row
                 save_jobs(jobs)
+                add_preset("mask", new_row[4])
+                if new_row[6]:
+                    add_preset("exclude", new_row[6])
 
                 # Opcjonalna aktualizacja history.log przy zmianie katalogu docelowego
                 updated_hist = 0
@@ -1024,7 +1666,38 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 note = f"Zapisano zmiany dla: {new_row[0]}"
                 if updated_hist:
                     note += f" (zaktualizowano {updated_hist} wpisów w history.log)"
+                if form.get("sync_scope") == "from_now":
+                    seeded = seed_history_for_job(new_row[0], new_row[3], new_row[4], new_row[5], new_row[6])
+                    note += f" (pominięto {seeded} obecnych plików)"
                 self._redirect("/jobs?msg=" + quote(note))
+            except Exception as e:
+                self._redirect("/jobs?err=" + quote(str(e)))
+            return
+
+        if parsed.path == "/jobs/pause":
+            try:
+                idx = int(form.get("index", "-1"))
+                minutes = int(form.get("minutes", "60"))
+                if minutes not in ALLOWED_PAUSE_MINUTES:
+                    raise ValueError("Niedozwolony czas pauzy.")
+                jobs = read_jobs()
+                if idx < 0 or idx >= len(jobs):
+                    raise ValueError("Nieprawidłowy indeks zadania.")
+                set_job_pause(jobs[idx], minutes)
+                note = f"Wstrzymano zadanie: {jobs[idx][0]} (do ręcznego wznowienia)" if minutes == 0 else f"Wstrzymano zadanie: {jobs[idx][0]} na {minutes} min."
+                self._redirect("/jobs?msg=" + quote(note))
+            except Exception as e:
+                self._redirect("/jobs?err=" + quote(str(e)))
+            return
+
+        if parsed.path == "/jobs/resume":
+            try:
+                idx = int(form.get("index", "-1"))
+                jobs = read_jobs()
+                if idx < 0 or idx >= len(jobs):
+                    raise ValueError("Nieprawidłowy indeks zadania.")
+                clear_job_pause(jobs[idx])
+                self._redirect("/jobs?msg=" + quote(f"Wznowiono zadanie: {jobs[idx][0]}"))
             except Exception as e:
                 self._redirect("/jobs?err=" + quote(str(e)))
             return
@@ -1091,6 +1764,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/remotes/delete":
             name = form.get("name", "").strip()
+            if form.get("confirm_delete") != "1":
+                self._redirect("/remotes/confirm-delete?name=" + quote(name))
+                return
             if not REMOTE_NAME_RE.match(name):
                 self._redirect("/remotes?err=" + quote("Nieprawidłowa nazwa połączenia."))
                 return
@@ -1117,7 +1793,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._redirect("/remotes?err=" + quote("Nieprawidłowa nazwa połączenia."))
                 return
             res = subprocess.run(
-                [RCLONE_BIN, "lsd", f"{name}:", "--contimeout", "10s", "--timeout", "15s"],
+                ["/usr/bin/sudo", "-n", "/usr/local/libexec/ingest_rclone_test", name],
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -1127,7 +1803,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if res.returncode == 0:
                 self._redirect("/remotes?msg=" + quote(f"Połączenie OK: {name}"))
             else:
-                self._redirect("/remotes?err=" + quote(f"Błąd połączenia z {name} (sprawdź host/port/poświadczenia)."))
+                detail = " ".join((res.stderr or res.stdout or "").split())[:160]
+                print(f"[remotes/test] name={name} rc={res.returncode} detail={detail}", flush=True)
+                msg_err = f"Błąd połączenia z {name} (rc={res.returncode}): {detail}" if detail else f"Błąd połączenia z {name} (rc={res.returncode}, brak komunikatu)."
+                self._redirect("/remotes?err=" + quote(msg_err))
             return
 
         self.send_response(404)
