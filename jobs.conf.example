@@ -1,3 +1,4 @@
-# Format: zrodlo|dst_remote|katalog_temp|katalog_docelowy|maska|tryb(flat/recursive/flatten)|wyklucz|tytul
-src_ftp:incoming|dst_sftp|/mnt/storage/temp|/mnt/storage/final|*.{mxf,MXF}|flat||Provider A - MXF
-src_ftp2:|dst_smb|D/Provider/temp|D/Provider/archive|*.{tar,TAR}|flatten|exclude_dir/**|Provider B - TAR
+# Format: zrodlo|dst_remote|katalog_temp|katalog_docelowy|maska|tryb(flat/recursive/flatten)|wyklucz|tytul|require_stability(1/0)
+src_ftp:incoming|dst_sftp|/mnt/storage/temp|/mnt/storage/final|*.{mxf,MXF}|flat||Provider A - MXF|1
+src_ftp2:|dst_smb|D/Provider/temp|D/Provider/archive|*.{tar,TAR}|flatten|exclude_dir/**|Provider B - TAR|1
+src_ftp:posters|dst_smb|D/Provider/posters|D/Provider/posters_ok|*.{jpg,JPG}|flat||Provider A - Posters|0

@@ -1,3 +1,21 @@
+## [2026-12-30] - v1.3.0
+
+### Added
+- **File stability queue (`pending_stability.json`) & 9th column `require_stability` in `jobs.conf`**:
+  - per-job toggle in the **Jobs** tab (`1` = 2 scans, `0` = immediate transfer),
+  - **Pending stability** card on the **Status** page and explicit empty state for the retry queue.
+- **Structured error table (`ingest.err`) correlated with `history.log`**:
+  - parses JSON lines from `rclone` and text script logs into **Czas**, **Poziom**, **Plik / cel**, **Stan pliku**, and **Opis bledu** columns,
+  - deduplicates lines, filters out `Attempt 1/1 failed with`, and translates `sizes differ`,
+  - **Stan pliku** badges (`POBRANY POZNIEJ` vs `BRAK W HISTORII`) stripping temporary `.<hex>.partial` and `.part` suffixes.
+- **Selective error actions (POST + CSRF + atomic `0600` writes)**:
+  - **Sprzataj rozwiazane** (`POST /clear-resolved-errors`) removes only entries already present in `history.log`,
+  - **Ponow** (`POST /retry-error`) resets `next_try_ts` in `retry_queue.json` for `BRAK W HISTORII` entries.
+- **Search and pagination for `ingest.log`** on the **Status** page (`q`, `job`, `page` query params).
+
+### Fixed
+- Added missing module-level `_load_history_basenames()` definition in `dashboard.py` (fixes `NameError` in `render_errors_table_html` and `/clear-resolved-errors`).
+
 ## [2026-12-30]
 
 ### Added

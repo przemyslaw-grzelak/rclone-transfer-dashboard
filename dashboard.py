@@ -219,7 +219,9 @@ def read_jobs() -> List[List[str]]:
         parts = s.split("|")
         while len(parts) < 8:
             parts.append("")
-        jobs.append(parts[:8])
+        if len(parts) < 9 or parts[8] not in ("0", "1"):
+            parts = parts[:8] + ["1"]
+        jobs.append(parts[:9])
     return jobs
 
 
@@ -242,7 +244,7 @@ def clean_title(val: str) -> str:
 def save_jobs(jobs: List[List[str]]) -> None:
     lines = [JOBS_HEADER]
     for j in jobs:
-        row = list(j[:8])
+        row = list(j[:9])
         while len(row) < 8:
             row.append("")
         lines.append("|".join(row))
@@ -454,7 +456,7 @@ def wrap_page(
 </head>
 <body>
   <div class="wrap">
-    <h1>Ingest VOD — Dashboard</h1>
+    <h1>Transfer Dashboard</h1>
     <div class="sub">Ostatnia aktualizacja: {now_str}</div>
     {nav_html(active_tab, logged_in, csrf)}
     {flash}
@@ -563,14 +565,164 @@ def render_ingest_log_table(log_lines: List[str], jobs: List[List[str]]) -> str:
     )
 
 
-def build_status_page(logged_in: bool, csrf: str, msg: str, err: str) -> bytes:
+def render_ingest_log_table_filtered(
+    log_lines: List[str],
+    jobs: List[List[str]],
+    log_q: str = "",
+    log_job: str = "",
+    log_page: int = 1,
+    per_page: int = 25,
+) -> str:
+    from urllib.parse import urlencode
+
+    job_titles: Dict[str, str] = {}
+    job_options: List[str] = []
+    seen_opts = set()
+    for j in jobs:
+        title = j[7].strip() if len(j) >= 8 and j[7] else ""
+        route = f"{j[0]} -> {j[1]}:{j[3]}" if len(j) >= 4 else ""
+        if title and route:
+            job_titles[route] = title
+        opt_label = title or route
+        if opt_label and opt_label not in seen_opts:
+            seen_opts.add(opt_label)
+            job_options.append(opt_label)
+
+    parsed = [_parse_log_entry(l) for l in log_lines]
+    file_meta: Dict[str, Tuple[str, str]] = {}
+    for item in parsed:
+        if item["route"]:
+            title = item["title"] or job_titles.get(item["route"], "")
+            base_f = item["file"].rsplit("/", 1)[-1]
+            file_meta.setdefault(base_f, (title, item["route"]))
+
+    enriched = []
+    q_low = log_q.strip().lower()
+    job_filter = log_job.strip()
+    for item in parsed:
+        route = item["route"]
+        title = item["title"] or (job_titles.get(route, "") if route else "")
+        if not route and item["kind"] == "ok":
+            base_f = item["file"].rsplit("/", 1)[-1]
+            if base_f in file_meta:
+                fb_title, fb_route = file_meta[base_f]
+                title = title or fb_title
+                route = fb_route
+        opt_label = title or route
+        if opt_label and opt_label not in seen_opts:
+            seen_opts.add(opt_label)
+            job_options.append(opt_label)
+
+        if q_low and q_low not in item["file"].lower() and q_low not in title.lower():
+            continue
+        if job_filter and job_filter != title and job_filter != route:
+            continue
+
+        enriched.append((item, title, route))
+
+    total = len(enriched)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = min(max(1, int(log_page)), total_pages)
+    start_i = (page - 1) * per_page
+    page_items = enriched[start_i:start_i + per_page]
+
+    # Pasek filtrów
+    opts_html = ['<option value="">Wszystkie zadania</option>']
+    for opt in sorted(job_options, key=lambda x: x.lower()):
+        sel = " selected" if opt == job_filter else ""
+        opt_esc = html.escape(opt, quote=True)
+        opts_html.append(f'<option value="{opt_esc}"{sel}>{html.escape(opt)}</option>')
+
+    q_esc = html.escape(log_q, quote=True)
+    clear_link = ' <a class="btn-secondary" href="/" style="padding:5px 10px;font-size:12px;text-decoration:none;">Wyczyść</a>' if (log_q or log_job) else ""
+    filter_bar = (
+        '<form method="get" action="/" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;">'
+        f'<input name="q" value="{q_esc}" placeholder="Szukaj nazwy pliku…" style="flex:1;min-width:190px;max-width:340px;padding:6px 9px;font-size:13px;">'
+        f'<select name="job" style="min-width:180px;max-width:300px;padding:6px 9px;font-size:13px;">{"".join(opts_html)}</select>'
+        '<button class="btn" type="submit" style="padding:6px 12px;font-size:13px;">Filtruj</button>'
+        f'{clear_link}'
+        f'<span class="muted" style="margin-left:auto;font-size:12px;">Znaleziono: {total}</span>'
+        '</form>'
+    )
+
+    if not page_items:
+        return filter_bar + '<p class="muted">(brak pasujących wpisów)</p>'
+
+    rows = []
+    for item, title, route in page_items:
+        ts_short = item["ts"][5:] if len(item["ts"]) == 19 else item["ts"]
+        if item["kind"] == "start":
+            st_html = '<span class="log-st log-st-start">START</span>'
+        elif item["kind"] == "ok":
+            st_html = '<span class="log-st log-st-ok">OK</span>'
+        else:
+            st_html = '<span class="log-st log-st-info">INFO</span>'
+
+        if title and route:
+            conn_html = (
+                f'<div class="log-conn-title">{html.escape(title)}</div>'
+                f'<div class="log-conn-route">{html.escape(route)}</div>'
+            )
+        elif title:
+            conn_html = f'<div class="log-conn-title">{html.escape(title)}</div>'
+        elif route:
+            conn_html = f'<div class="log-conn-title">{html.escape(route)}</div>'
+        else:
+            conn_html = '<span class="muted">—</span>'
+
+        file_html = f'<span class="log-file">{html.escape(item["file"])}</span>'
+        rows.append(
+            f'<tr><td class="log-ts">{html.escape(ts_short)}</td>'
+            f'<td>{st_html}</td><td>{conn_html}</td><td>{file_html}</td></tr>'
+        )
+
+    def _page_url(target_p: int) -> str:
+        params = {}
+        if log_q:
+            params["q"] = log_q
+        if log_job:
+            params["job"] = log_job
+        if target_p > 1:
+            params["page"] = str(target_p)
+        return "/?" + urlencode(params) if params else "/"
+
+    pager_html = ""
+    if total_pages > 1:
+        prev_btn = (
+            f'<a class="btn-secondary" href="{html.escape(_page_url(page - 1), quote=True)}" style="padding:4px 10px;font-size:12px;text-decoration:none;">← Poprzednia</a>'
+            if page > 1
+            else '<span class="muted" style="font-size:12px;padding:4px 10px;">← Poprzednia</span>'
+        )
+        next_btn = (
+            f'<a class="btn-secondary" href="{html.escape(_page_url(page + 1), quote=True)}" style="padding:4px 10px;font-size:12px;text-decoration:none;">Następna →</a>'
+            if page < total_pages
+            else '<span class="muted" style="font-size:12px;padding:4px 10px;">Następna →</span>'
+        )
+        pager_html = (
+            '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;">'
+            f'{prev_btn}'
+            f'<span class="muted" style="font-size:12px;">Strona {page} z {total_pages}</span>'
+            f'{next_btn}'
+            '</div>'
+        )
+
+    return (
+        filter_bar
+        + '<div class="table-wrap"><table class="log-table">'
+        '<thead><tr><th>Czas</th><th>Status</th><th>Zadanie / połączenie</th><th>Plik</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>'
+        + pager_html
+    )
+
+
+def build_status_page(logged_in: bool, csrf: str, msg: str, err: str, log_q: str = "", log_job: str = "", log_page: int = 1) -> bytes:
     locked = has_active_locks()
     active_cmds = get_active_transfers()
     progresses = read_all_progress() if active_cmds else []
     cfg = read_settings()
     jobs = read_jobs()
     history_count = count_lines(HISTORY_FILE)
-    log_lines = list(reversed(read_tail(OUT_LOG, 25)))
+    log_lines = list(reversed(read_tail(OUT_LOG, 2000)))
     err_lines = list(reversed(read_new_errors(20)))
     lim_state = "WŁ" if cfg["LIMITER_ENABLED"] == "1" else "WYŁ"
 
@@ -618,21 +770,26 @@ def build_status_page(logged_in: bool, csrf: str, msg: str, err: str) -> bytes:
         _badge = f' <span class="badge paused">PAUZA ({html.escape(_plabel)})</span>' if _plabel else ""
         _cls = ' class="row-paused"' if _plabel else ""
         _tcell = f'<strong>{html.escape(j[7])}</strong>' if j[7] else '<span class="muted">—</span>'
+        _stab_lbl = '<span class="badge" style="background:#14532d;color:#86efac;">2 skany</span>' if j[8] != "0" else '<span class="badge" style="background:#1e3a8a;color:#bfdbfe;">Od razu</span>'
         _jobs_tr.append(
             f"<tr{_cls}><td>{_tcell}{_badge}</td><td>{html.escape(j[0])}</td><td>{html.escape(j[1] + ':' + j[3])}</td>"
-            f"<td>{html.escape(j[4])}</td><td>{html.escape(j[5])}</td></tr>"
+            f"<td>{html.escape(j[4])}</td><td>{html.escape(j[5])}</td><td>{_stab_lbl}</td></tr>"
         )
-    jobs_rows = "".join(_jobs_tr) or '<tr><td colspan="5">Brak aktywnych zadań w jobs.conf</td></tr>'
+    jobs_rows = "".join(_jobs_tr) or '<tr><td colspan="6">Brak aktywnych zadań w jobs.conf</td></tr>'
 
-    log_table_html = render_ingest_log_table(log_lines, jobs)
+    log_table_html = render_ingest_log_table_filtered(log_lines, jobs, log_q=log_q, log_job=log_job, log_page=log_page, per_page=25)
     err_html = "\n".join(html.escape(l) for l in err_lines)
+    err_table_html = render_errors_table_html(err_lines, logged_in=logged_in, csrf=csrf)
     err_box_class = "card err-card" if err_lines else "card"
     clear_btn = ""
     if err_lines and logged_in:
         clear_btn = (
             f'<form method="post" action="/clear-errors" style="display:inline;">'
             f'<input type="hidden" name="csrf" value="{html.escape(csrf)}">'
-            f'<button class="btn-secondary" type="submit">Wyczyść błędy</button></form>'
+            f'<button class="btn-secondary" type="submit">Wyczyść błędy</button></form> '
+            f'<form method="post" action="/clear-resolved-errors" style="display:inline;">'
+            f'<input type="hidden" name="csrf" value="{html.escape(csrf)}">'
+            f'<button class="btn-secondary" type="submit">Sprzątaj rozwiązane</button></form>'
         )
     elif err_lines:
         clear_btn = '<a class="btn-secondary" href="/login">Zaloguj, aby wyczyścić</a>'
@@ -640,11 +797,15 @@ def build_status_page(logged_in: bool, csrf: str, msg: str, err: str) -> bytes:
     err_content = (
         f'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
         f'<span style="color:#f87171;font-size:12px;">Nowe wpisy błędów</span>{clear_btn}</div>'
-        f"<pre>{err_html}</pre>"
+        f"{err_table_html}"
         if err_lines
         else '<p class="ok">Brak nowych błędów w ingest.err</p>'
     )
 
+    pending_stab_html = render_pending_stability_html() if logged_in else ""
+    retry_table_html, _retry_cnt = render_retry_table_html(csrf) if logged_in else ("", 0)
+    if _retry_cnt > 0:
+        err_box_class = "card err-card"
     body = f"""
     <div class="grid">
       <div class="card"><div class="label">Status</div>{status_badge}</div>
@@ -654,13 +815,14 @@ def build_status_page(logged_in: bool, csrf: str, msg: str, err: str) -> bytes:
     <div class="card"><div class="label">Bieżąca operacja</div>{status_detail}</div>
     <div class="card">
       <div class="label">Kolejka zadań (jobs.conf)</div>
-      <table><thead><tr><th>Nazwa</th><th>Źródło</th><th>Katalog docelowy</th><th>Maska</th><th>Tryb</th></tr></thead>
+      <table><thead><tr><th>Nazwa</th><th>Źródło</th><th>Katalog docelowy</th><th>Maska</th><th>Tryb</th><th>Stabilność</th></tr></thead>
       <tbody>{jobs_rows}</tbody></table>
     </div>
     <div class="card"><div class="label">Ostatnie zdarzenia (ingest.log)</div>{log_table_html}</div>
-    <div class="{err_box_class}"><div class="label">Błędy (ingest.err)</div>{err_content}</div>
+    <div class="card"><div class="label">Oczekujące na stabilizację (pending_stability)</div>{pending_stab_html}</div>
+    <div class="{err_box_class}"><div class="label">Kolejka ponowień i błędy</div>{retry_table_html}{err_content}</div>
     """
-    return wrap_page("Status", body, "status", logged_in, csrf, msg, err, auto_refresh=True)
+    return wrap_page("Status", body, "status", logged_in, csrf, msg, err, auto_refresh=(not (log_q or log_job or log_page > 1)))
 
 
 def build_login_page(err: str = "") -> bytes:
@@ -787,7 +949,8 @@ def build_jobs_page(csrf: str, msg: str = "", err: str = "") -> bytes:
           <td>{html.escape(j[4])}</td>
           <td>{html.escape(j[5])}</td>
           <td>{html.escape(j[6])}</td>
-          <td style="white-space:nowrap;">
+          <td>{'<span class="badge" style="background:#14532d;color:#86efac;">2 skany</span>' if (len(j) < 9 or j[8] != "0") else '<span class="badge" style="background:#1e3a8a;color:#bfdbfe;">Od razu</span>'}</td>
+        <td style="white-space:nowrap;">
             {_pause_ctrl}<a class="btn-secondary" href="/jobs/edit?index={idx}" style="margin-right:4px;">Edytuj</a>
             <form method="post" action="/jobs/delete" style="display:inline;">
               <input type="hidden" name="csrf" value="{html.escape(csrf)}">
@@ -808,7 +971,7 @@ def build_jobs_page(csrf: str, msg: str = "", err: str = "") -> bytes:
       <div class="label">Istniejące zadania (jobs.conf)</div>
       <p class="muted">Uwaga: zmiana katalogu docelowego w jobs.conf wymaga zaktualizowania wpisów w history.log, inaczej starsze pliki zostaną pobrane ponownie.</p>
       <div class="table-wrap"><table class="jobs-table">
-        <thead><tr><th>Nazwa</th><th>Źródło</th><th>dst_remote</th><th>Katalog temp</th><th>Katalog docelowy</th><th>Maska</th><th>Tryb</th><th>Wyklucz</th><th>Akcja</th></tr></thead>
+        <thead><tr><th>Nazwa</th><th>Źródło</th><th>dst_remote</th><th>Katalog temp</th><th>Katalog docelowy</th><th>Maska</th><th>Tryb</th><th>Wyklucz</th><th>Stabilność</th><th>Akcja</th></tr></thead>
         <tbody>{rows}</tbody>
       </table></div>
     </div>
@@ -817,18 +980,19 @@ def build_jobs_page(csrf: str, msg: str = "", err: str = "") -> bytes:
       <form method="post" action="/jobs/add">
         <input type="hidden" name="csrf" value="{html.escape(csrf)}">
         <div class="form-grid">
-          <div style="grid-column:1 / -1;"><label class="muted">Nazwa / tytuł zadania (opcjonalnie)</label><input name="title" maxlength="80" placeholder="np. Provider A — pliki TS"></div>
+          <div style="grid-column:1 / -1;"><label class="muted">Nazwa / tytuł zadania (opcjonalnie)</label><input name="title" maxlength="80" placeholder="np. Dostawca A — materiały"></div>
           <div><label class="muted">Źródło (remote rclone)</label>{_build_remote_select("src_remote_base", remotes, "", include_empty=True)}</div>
           <div><label class="muted">Podkatalog źródła (opcjonalnie)</label><input id="src_subpath_input" name="src_subpath" list="src_subpath_list" placeholder="np. incoming" autocomplete="off"><datalist id="src_subpath_list"></datalist><div id="src_subpath_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
           <div><label class="muted">dst_remote</label>{_build_remote_select("dst_remote", remotes, "", include_empty=True)}</div>
-          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" placeholder="np. incoming/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
-          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" placeholder="np. incoming/ready" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" placeholder="np. H/Agata/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" placeholder="np. H/Agata/history" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
           <div><label class="muted">Maska (np. *.{{tar,TAR}})</label><input name="mask" required>{mask_presets_html}</div>
           <div><label class="muted">Tryb</label><select name="mode">{mode_opts}</select></div>
           <div><label class="muted">Wyklucz (opcjonalnie, np. t_4k/**)</label><input name="exclude">{excl_presets_html}</div>
         </div>
         <div style="margin:12px 0;"><label class="muted">Zakres pobierania</label><select name="sync_scope"><option value="all">Pobieraj wszystkie</option><option value="from_now">Pobieraj od teraz (pomiń obecne pliki)</option></select></div>
-        <button class="btn" type="submit">Dodaj zadanie</button>
+        <div style="margin:12px 0;"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;"><input type="checkbox" name="require_stability" value="1" checked style="width:auto;"><span>Wymagaj stabilności rozmiaru (2 kolejne skany przed pobraniem; wyłącz dla małych XML/XLSX/JPG)</span></label></div>
+      <button class="btn" type="submit">Dodaj zadanie</button>
       </form>
     </div>
     """
@@ -841,6 +1005,7 @@ def build_job_edit_page(index: int, csrf: str, msg: str = "", err: str = "") -> 
     if index < 0 or index >= len(jobs):
         return wrap_page("Błąd", '<div class="card"><p>Nieprawidłowy indeks zadania.</p><a class="btn-secondary" href="/jobs">Wróć</a></div>', "jobs", True, csrf)
     j = jobs[index]
+    _stab_checked = " checked" if (len(j) < 9 or j[8] != "0") else ""
     remotes = get_rclone_remotes()
     src_base, src_sub = _split_src_remote(j[0])
     mode_opts = "".join(
@@ -857,12 +1022,12 @@ def build_job_edit_page(index: int, csrf: str, msg: str = "", err: str = "") -> 
         <input type="hidden" name="csrf" value="{html.escape(csrf)}">
         <input type="hidden" name="index" value="{index}">
         <div class="form-grid">
-          <div style="grid-column:1 / -1;"><label class="muted">Nazwa / tytuł zadania (opcjonalnie)</label><input name="title" maxlength="80" value="{html.escape(j[7])}" placeholder="np. Provider A — pliki TS"></div>
+          <div style="grid-column:1 / -1;"><label class="muted">Nazwa / tytuł zadania (opcjonalnie)</label><input name="title" maxlength="80" value="{html.escape(j[7])}" placeholder="np. Dostawca A — materiały"></div>
           <div><label class="muted">Źródło (remote rclone)</label>{_build_remote_select("src_remote_base", remotes, src_base, include_empty=False)}</div>
           <div><label class="muted">Podkatalog źródła (opcjonalnie)</label><input id="src_subpath_input" name="src_subpath" list="src_subpath_list" value="{html.escape(src_sub)}" placeholder="np. incoming" autocomplete="off"><datalist id="src_subpath_list"></datalist><div id="src_subpath_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
           <div><label class="muted">dst_remote</label>{_build_remote_select("dst_remote", remotes, j[1], include_empty=False)}</div>
-          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" value="{html.escape(j[2])}" placeholder="np. incoming/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
-          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" value="{html.escape(j[3])}" placeholder="np. incoming/ready" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" value="{html.escape(j[2])}" placeholder="np. H/Agata/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" value="{html.escape(j[3])}" placeholder="np. H/Agata/history" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
           <div><label class="muted">Maska</label><input name="mask" value="{html.escape(j[4])}" required>{mask_presets_html}</div>
           <div><label class="muted">Tryb</label><select name="mode">{mode_opts}</select></div>
           <div><label class="muted">Wyklucz (opcjonalnie)</label><input name="exclude" value="{html.escape(j[6])}">{excl_presets_html}</div>
@@ -874,6 +1039,7 @@ def build_job_edit_page(index: int, csrf: str, msg: str = "", err: str = "") -> 
           </label>
         </div>
         <div style="margin:12px 0;"><label class="muted">Zakres pobierania</label><select name="sync_scope"><option value="all">Pobieraj wszystkie (bez zmian w historii)</option><option value="from_now">Pobieraj od teraz (dopisz obecne pliki do pominięcia)</option></select></div>
+        <div style="margin:12px 0;"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;"><input type="checkbox" name="require_stability" value="1"{_stab_checked} style="width:auto;"><span>Wymagaj stabilności rozmiaru (2 kolejne skany przed pobraniem; wyłącz dla małych XML/XLSX/JPG)</span></label></div>
         <button class="btn" type="submit">Zapisz zmiany</button>
         <a class="btn-secondary" href="/jobs" style="margin-left:8px;">Anuluj</a>
       </form>
@@ -1071,7 +1237,7 @@ def build_settings_page(csrf: str, msg: str = "", err: str = "") -> bytes:
     body = f"""
     <div class="card">
       <div class="label">Limit globalny (settings.conf)</div>
-      <p class="muted">Określa łączną maksymalną liczbę równoległych pobrań na serwerze ze wszystkich źródeł razem.</p>
+      <p class="muted">Określa łączną maksymalną liczbę równoległych pobrań na MaczekVOD ze wszystkich serwerów razem.</p>
       <form method="post" action="/settings/save">
         <input type="hidden" name="csrf" value="{html.escape(csrf)}">
         <div class="form-grid">
@@ -1082,7 +1248,7 @@ def build_settings_page(csrf: str, msg: str = "", err: str = "") -> bytes:
     </div>
     <div class="card">
       <div class="label">Limity per serwer źródłowy (remote_limits.json)</div>
-      <p class="muted">Domyślnie dla każdego serwera źródłowego idzie <strong>1</strong> zadanie naraz (bezpieczne dla zewnętrznych FTP). Dla własnego serwera FTP (np. <code>internal_ftp</code>) możesz zwiększyć limit, aby duże pliki nie blokowały mniejszych zadań.</p>
+      <p class="muted">Domyślnie dla każdego serwera źródłowego idzie <strong>1</strong> zadanie naraz (bezpieczne dla zewnętrznych FTP, np. C+). Dla własnego FTP (np. <code>toya_ftp</code>) możesz zwiększyć limit, aby duże pliki nie blokowały mniejszych zadań.</p>
       <form method="post" action="/settings/remote-limits">
         <input type="hidden" name="csrf" value="{html.escape(csrf)}">
         <div class="table-wrap"><table>
@@ -1467,6 +1633,440 @@ def clear_job_pause(j: List[str]) -> None:
         save_pauses(data)
 
 
+RETRY_QUEUE_FILE = BASE_DIR / "retry_queue.json"
+RETRY_STATE_LOCK = "/tmp/ingest_vod_state.lock"
+
+
+def read_retry_queue() -> dict:
+    if not RETRY_QUEUE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(RETRY_QUEUE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def reset_retry_item(item_key: str) -> bool:
+    import fcntl
+    import time
+
+    with open(RETRY_STATE_LOCK, "a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        data = read_retry_queue()
+        if item_key not in data or not isinstance(data[item_key], dict):
+            return False
+        data[item_key]["next_retry_ts"] = 0
+        data[item_key]["status"] = "retrying"
+        data[item_key]["attempts"] = 0
+        tmp = RETRY_QUEUE_FILE.with_suffix(".json.tmp_ui")
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, RETRY_QUEUE_FILE)
+        except Exception:
+            if tmp.exists():
+                tmp.unlink()
+            raise
+    return True
+
+
+def dismiss_retry_item(item_key: str) -> bool:
+    import fcntl
+
+    with open(RETRY_STATE_LOCK, "a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        data = read_retry_queue()
+        if item_key not in data:
+            return False
+        del data[item_key]
+        tmp = RETRY_QUEUE_FILE.with_suffix(".json.tmp_ui")
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, RETRY_QUEUE_FILE)
+        except Exception:
+            if tmp.exists():
+                tmp.unlink()
+            raise
+    return True
+
+
+def render_retry_table_html(csrf: str) -> tuple:
+    import time
+    from datetime import datetime as _dt
+
+    rq = read_retry_queue()
+    if not rq:
+        return '<p class="muted" style="font-size:12px;margin:0 0 10px 0;">Kolejka ponowień jest pusta.</p>', 0
+
+    now = int(time.time())
+    items = sorted(
+        rq.items(),
+        key=lambda kv: int(kv[1].get("last_error_ts", 0)) if isinstance(kv[1], dict) else 0,
+        reverse=True,
+    )
+    rows = []
+    csrf_esc = html.escape(csrf, quote=True)
+    for key, info in items:
+        if not isinstance(info, dict):
+            continue
+        last_ts = int(info.get("last_error_ts", 0))
+        ts_str = _dt.fromtimestamp(last_ts).strftime("%Y-%m-%d %H:%M:%S") if last_ts > 0 else "—"
+        title = str(info.get("title") or "").strip()
+        src_r = str(info.get("src_remote") or "").strip()
+        dst_r = str(info.get("dst_remote") or "").strip()
+        dest_f = str(info.get("dest_final") or "").strip()
+        fname = str(info.get("file") or "").strip()
+        reason = str(info.get("reason") or "Nieznany błąd").strip()
+        if reason.startswith("{") and '"msg":' in reason:
+            try:
+                parsed_r = json.loads(reason)
+                reason = str(parsed_r.get("msg") or reason)
+            except Exception:
+                pass
+        if len(reason) > 160:
+            reason = reason[:157] + "…"
+
+        attempts = int(info.get("attempts", 0))
+        max_att = int(info.get("max_attempts", 6))
+        status = str(info.get("status") or "retrying")
+        next_ts = int(info.get("next_retry_ts", 0))
+
+        if status == "requires_attention":
+            attempt_html = f'<span class="badge" style="background:#991b1b;color:#fff;">WYMAGA UWAGI ({attempts}/{max_att})</span>'
+        elif next_ts > now:
+            mins = max(1, (next_ts - now + 59) // 60)
+            attempt_html = f'<span class="badge" style="background:#92400e;color:#fde68a;">Próba {attempts}/{max_att}</span><div class="muted" style="font-size:11px;margin-top:2px;">za ~{mins} min</div>'
+        else:
+            attempt_html = f'<span class="badge" style="background:#1e3a8a;color:#bfdbfe;">Gotowe ({attempts}/{max_att})</span>'
+
+        route = f"{src_r} → {dst_r}:{dest_f}"
+        if title:
+            job_html = f'<strong>{html.escape(title)}</strong><div class="muted" style="font-size:11px;">{html.escape(route)}</div>'
+        else:
+            job_html = html.escape(route)
+        key_esc = html.escape(key, quote=True)
+
+        rows.append(
+            '<tr>'
+            f'<td style="white-space:nowrap;font-size:12px;">{html.escape(ts_str)}</td>'
+            f'<td>{job_html}</td>'
+            f'<td style="word-break:break-all;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;">{html.escape(fname)}</td>'
+            f'<td style="font-size:12px;color:#fca5a5;">{html.escape(reason)}</td>'
+            f'<td style="white-space:nowrap;">{attempt_html}</td>'
+            '<td style="white-space:nowrap;">'
+            '<form method="post" action="/errors/retry" style="display:inline;margin-right:4px;">'
+            f'<input type="hidden" name="csrf" value="{csrf_esc}">'
+            f'<input type="hidden" name="item_key" value="{key_esc}">'
+            '<button class="btn" type="submit" style="padding:4px 9px;font-size:12px;">Ponów</button>'
+            '</form>'
+            '<form method="post" action="/errors/dismiss" style="display:inline;">'
+            f'<input type="hidden" name="csrf" value="{csrf_esc}">'
+            f'<input type="hidden" name="item_key" value="{key_esc}">'
+            '<button class="btn-secondary" type="submit" style="padding:4px 8px;font-size:12px;" title="Usuń z kolejki ponowień">&times;</button>'
+            '</form>'
+            '</td>'
+            '</tr>'
+        )
+
+    table = (
+        '<div style="overflow-x:auto;margin-bottom:12px;">'
+        '<table>'
+        '<thead><tr><th>Czas</th><th>Zadanie / połączenie</th><th>Plik</th><th>Powód</th><th>Próba / następna</th><th>Akcja</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody>'
+        '</table>'
+        '</div>'
+    )
+    return table, len(rows)
+
+
+PENDING_STABILITY_FILE = BASE_DIR / "pending_stability.json"
+
+
+def render_pending_stability_html() -> str:
+    from datetime import datetime as _dt
+
+    if not PENDING_STABILITY_FILE.exists():
+        return '<p class="muted" style="font-size:12px;margin:0 0 10px 0;">Brak plików oczekujących na stabilizację rozmiaru.</p>'
+    try:
+        data = json.loads(PENDING_STABILITY_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not data:
+            return '<p class="muted" style="font-size:12px;margin:0 0 10px 0;">Brak plików oczekujących na stabilizację rozmiaru.</p>'
+    except Exception:
+        return '<p class="muted" style="font-size:12px;margin:0 0 10px 0;">Nie udało się odczytać pending_stability.json.</p>'
+
+    rows = []
+    for key, info in sorted(data.items()):
+        if not isinstance(info, dict):
+            continue
+        parts = key.split("|", 2)
+        src_r = parts[0] if len(parts) > 0 else ""
+        dest_f = parts[1] if len(parts) > 1 else ""
+        fname = parts[2] if len(parts) > 2 else key
+        size_raw = str(info.get("size") or "")
+        if size_raw.isdigit():
+            sz_val = int(size_raw)
+            if sz_val >= 1024 * 1024:
+                size_str = f"{sz_val / (1024 * 1024):.1f} MB"
+            elif sz_val >= 1024:
+                size_str = f"{sz_val / 1024:.1f} KB"
+            else:
+                size_str = f"{sz_val} B"
+        else:
+            size_str = size_raw or "—"
+        seen_ts = int(info.get("seen_ts", 0))
+        seen_str = _dt.fromtimestamp(seen_ts).strftime("%Y-%m-%d %H:%M:%S") if seen_ts > 0 else "—"
+        rows.append(
+            f'<tr>'
+            f'<td style="white-space:nowrap;font-size:12px;">{html.escape(seen_str)}</td>'
+            f'<td style="font-size:12px;">{html.escape(src_r)} → {html.escape(dest_f)}</td>'
+            f'<td style="word-break:break-all;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;">{html.escape(fname)}</td>'
+            f'<td style="white-space:nowrap;font-size:12px;">{html.escape(size_str)}</td>'
+            f'</tr>'
+        )
+    return (
+        '<div style="overflow-x:auto;margin-bottom:12px;">'
+        '<table>'
+        '<thead><tr><th>Wykryto</th><th>Źródło → cel</th><th>Plik</th><th>Rozmiar (1. skan)</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody>'
+        '</table>'
+        '</div>'
+    )
+
+
+def _humanize_err_msg(msg: str) -> str:
+    low = msg.lower()
+    if "sizes differ" in low:
+        return "Plik zmieniał się w trakcie transferu (niezgodny rozmiar źródło/cel)."
+    if "no route to host" in low:
+        return "Brak trasy do hosta lub blokada sieci lokalnej."
+    if "connection refused" in low:
+        return "Serwer odrzucił połączenie."
+    if "i/o timeout" in low or "timed out" in low:
+        return "Przekroczono czas oczekiwania na odpowiedź serwera."
+    if "permission denied" in low or "access is denied" in low:
+        return "Brak uprawnień dostępu do pliku lub katalogu."
+    if "file not found" in low or "object not found" in low or "no such file" in low:
+        return "Nie znaleziono pliku lub katalogu po stronie źródłowej."
+    return msg
+
+
+def _load_history_basenames() -> set:
+    names = set()
+    if not HISTORY_FILE.exists():
+        return names
+    try:
+        for line in HISTORY_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split("|")
+            if len(parts) >= 3 and parts[2]:
+                names.add(parts[2].rsplit("/", 1)[-1].strip())
+    except Exception:
+        pass
+    return names
+
+
+def render_errors_table_html(err_lines: List[str], logged_in: bool = False, csrf: str = "") -> str:
+    if not err_lines:
+        return ""
+    history_names = _load_history_basenames()
+    rows = []
+    seen = set()
+    for raw in err_lines:
+        line = raw.strip()
+        if not line or line in seen:
+            continue
+        seen.add(line)
+
+        ts_str = "—"
+        level = "BŁĄD"
+        target = "—"
+        detail = line
+
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                obj = json.loads(line)
+                t_raw = str(obj.get("time") or "")
+                ts_str = t_raw[:19].replace("T", " ") if len(t_raw) >= 19 else (t_raw or "—")
+                lvl_raw = str(obj.get("level") or "error").lower()
+                level = "OSTRZ." if lvl_raw in ("warn", "warning") else "RCLONE"
+                msg_raw = str(obj.get("msg") or line)
+                if "Attempt 1/1 failed with" in msg_raw:
+                    continue
+                detail = _humanize_err_msg(msg_raw)
+                obj_name = str(obj.get("object") or "")
+                if obj_name:
+                    target = obj_name
+            except Exception:
+                detail = _humanize_err_msg(line)
+        else:
+            m = re.match(r"^\[([0-9\-:\s]{16,19})\]\s*([A-ZĄĆĘŁŃÓŚŹŻa-ząćęłńóśźż_]+):\s*(.*)$", line)
+            if m:
+                ts_str = m.group(1).strip()
+                level = m.group(2).strip().upper()
+                body = m.group(3).strip()
+                m_file = re.search(r"pliku\s+(\S+)", body)
+                if m_file:
+                    target = m_file.group(1)
+                detail = _humanize_err_msg(body)
+
+        if level in ("BŁĄD", "ERROR", "RCLONE"):
+            lvl_badge = '<span class="badge" style="background:#7f1d1d;color:#fecaca;">' + html.escape(level) + '</span>'
+        else:
+            lvl_badge = '<span class="badge" style="background:#78350f;color:#fde68a;">' + html.escape(level) + '</span>'
+
+        base_name = target.rsplit("/", 1)[-1]
+        base_clean = re.sub(r"\.[0-9a-fA-F]{6,12}\.partial$", "", base_name)
+        base_clean = re.sub(r"\.part$", "", base_clean)
+        if target != "—" and base_clean in history_names:
+            file_state = '<span class="badge" style="background:#14532d;color:#86efac;">POBRANY PÓŹNIEJ</span>'
+        elif target != "—":
+            retry_btn = ""
+            if logged_in and csrf:
+                retry_btn = (
+                    ' <form method="post" action="/retry-error" style="display:inline;margin-left:6px;">'
+                    '<input type="hidden" name="csrf" value="' + html.escape(csrf) + '">'
+                    '<input type="hidden" name="file" value="' + html.escape(base_clean) + '">'
+                    '<button class="btn-secondary" type="submit" style="padding:2px 8px;font-size:11px;">Ponów</button>'
+                    '</form>'
+                )
+            file_state = '<span class="badge" style="background:#78350f;color:#fde68a;">BRAK W HISTORII</span>' + retry_btn
+        else:
+            file_state = '<span class="muted">—</span>'
+
+        ts_short = ts_str[5:] if len(ts_str) == 19 else ts_str
+        rows.append(
+            "<tr>"
+            '<td style="white-space:nowrap;font-size:12px;">' + html.escape(ts_short) + "</td>"
+            "<td>" + lvl_badge + "</td>"
+            '<td style="word-break:break-all;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#fbbf24;">' + html.escape(target) + "</td>"
+            '<td style="white-space:nowrap;">' + file_state + "</td>"
+            '<td style="font-size:12px;">' + html.escape(detail) + "</td>"
+            "</tr>"
+        )
+
+    if not rows:
+        return '<p class="muted" style="font-size:12px;margin:0;">Brak błędów do wyświetlenia.</p>'
+
+    return (
+        '<div style="overflow-x:auto;">'
+        '<table>'
+        '<thead><tr><th>Czas</th><th>Poziom</th><th>Plik / cel</th><th>Stan pliku</th><th>Opis błędu</th></tr></thead>'
+        '<tbody>' + "".join(rows) + '</tbody>'
+        '</table>'
+        '</div>'
+    )
+
+
+
+def _extract_err_basename(raw_line: str) -> str:
+    line = raw_line.strip()
+    if not line:
+        return ""
+    target = ""
+    if line.startswith("{") and line.endswith("}"):
+        try:
+            obj = json.loads(line)
+            target = str(obj.get("object") or "")
+        except Exception:
+            target = ""
+    else:
+        m_file = re.search(r"pliku\s+(\S+)", line)
+        if m_file:
+            target = m_file.group(1)
+    if not target:
+        return ""
+    base = target.rsplit("/", 1)[-1]
+    base = re.sub(r"\.[0-9a-fA-F]{6,12}\.partial$", "", base)
+    base = re.sub(r"\.part$", "", base)
+    return base
+
+
+def clean_resolved_errors() -> int:
+    if not ERR_LOG.exists():
+        return 0
+    history_names = _load_history_basenames()
+    size = ERR_LOG.stat().st_size
+    offset = 0
+    if ERR_OFFSET_FILE.exists():
+        try:
+            offset = int(ERR_OFFSET_FILE.read_text(encoding="utf-8").strip() or "0")
+        except ValueError:
+            offset = 0
+    if offset > size:
+        offset = 0
+    if offset == size:
+        return 0
+
+    with ERR_LOG.open("rb") as f:
+        f.seek(offset)
+        unread_text = f.read().decode("utf-8", errors="replace")
+
+    kept = []
+    removed = 0
+    for line in unread_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        base = _extract_err_basename(s)
+        if base and base in history_names:
+            removed += 1
+            continue
+        kept.append(s)
+
+    if removed > 0:
+        tmp_err = ERR_LOG.with_suffix(".err.tmp_clean")
+        try:
+            payload = ("\n".join(kept) + "\n") if kept else ""
+            tmp_err.write_text(payload, encoding="utf-8")
+            os.chmod(tmp_err, 0o600)
+            os.replace(tmp_err, ERR_LOG)
+        except Exception:
+            if tmp_err.exists():
+                tmp_err.unlink()
+            raise
+        ERR_OFFSET_FILE.write_text("0", encoding="utf-8")
+    return removed
+
+
+def reset_retry_for_basename(target_name: str) -> int:
+    rq_path = BASE_DIR / "retry_queue.json"
+    if not rq_path.exists():
+        return 0
+    clean = target_name.rsplit("/", 1)[-1].strip()
+    clean = re.sub(r"\.[0-9a-fA-F]{6,12}\.partial$", "", clean)
+    clean = re.sub(r"\.part$", "", clean)
+    if not clean:
+        return 0
+    try:
+        data = json.loads(rq_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return 0
+    except Exception:
+        return 0
+
+    changed = 0
+    for key, info in data.items():
+        if not isinstance(info, dict):
+            continue
+        k_base = key.split("|")[-1].rsplit("/", 1)[-1].strip()
+        if k_base == clean:
+            info["next_try_ts"] = 0
+            changed += 1
+
+    if changed > 0:
+        tmp_rq = rq_path.with_suffix(".json.tmp_retry")
+        try:
+            tmp_rq.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.chmod(tmp_rq, 0o600)
+            os.replace(tmp_rq, rq_path)
+        except Exception:
+            if tmp_rq.exists():
+                tmp_rq.unlink()
+            raise
+    return changed
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         return
@@ -1544,7 +2144,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         csrf = str(sess["csrf"]) if sess else ""
 
         if parsed.path in ("/", "/index.html"):
-            self._send_html(build_status_page(logged_in, csrf, msg, err))
+            self._send_html(build_status_page(logged_in, csrf, msg, err, log_q=(qs.get("q", [""])[0] if "qs" in locals() else parse_qs(parsed.query).get("q", [""])[0]).strip()[:128], log_job=(qs.get("job", [""])[0] if "qs" in locals() else parse_qs(parsed.query).get("job", [""])[0]).strip()[:80], log_page=(int((qs.get("page", ["1"])[0] if "qs" in locals() else parse_qs(parsed.query).get("page", ["1"])[0]) or "1") if (qs.get("page", ["1"])[0] if "qs" in locals() else parse_qs(parsed.query).get("page", ["1"])[0]).isdigit() else 1)))
             return
         if parsed.path == "/login":
             if logged_in:
@@ -1775,6 +2375,43 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if parsed.path == "/errors/retry":
+            item_key = form.get("item_key", "").strip()
+            if not item_key or len(item_key) > 512:
+                self._redirect("/?err=" + quote("Nieprawidłowy klucz pliku."))
+                return
+            if reset_retry_item(item_key):
+                self._redirect("/?msg=" + quote("Plik ustawiony do ponowienia w najbliższym cyklu."))
+            else:
+                self._redirect("/?err=" + quote("Nie znaleziono pliku w kolejce ponowień."))
+            return
+
+        if parsed.path == "/errors/dismiss":
+            item_key = form.get("item_key", "").strip()
+            if not item_key or len(item_key) > 512:
+                self._redirect("/?err=" + quote("Nieprawidłowy klucz pliku."))
+                return
+            if dismiss_retry_item(item_key):
+                self._redirect("/?msg=" + quote("Usunięto wpis z kolejki ponowień."))
+            else:
+                self._redirect("/?err=" + quote("Nie znaleziono pliku w kolejce ponowień."))
+            return
+
+        if parsed.path == "/retry-error":
+            target_file = form.get("file", "").strip()[:255]
+            cnt = reset_retry_for_basename(target_file)
+            if cnt > 0:
+                note = "Zresetowano oczekiwanie w kolejce ponowień dla: " + target_file
+            else:
+                note = "Plik nie jest w kolejce ponowień — zostanie sprawdzony w następnym cyklu: " + (target_file or "—")
+            self._redirect("/?msg=" + quote(note))
+            return
+
+        if parsed.path == "/clear-resolved-errors":
+            removed = clean_resolved_errors()
+            self._redirect("/?msg=" + quote(f"Usunięto rozwiązane błędy: {removed}"))
+            return
+
         if parsed.path == "/clear-errors":
             size = ERR_LOG.stat().st_size if ERR_LOG.exists() else 0
             ERR_OFFSET_FILE.write_text(str(size), encoding="utf-8")
@@ -1835,6 +2472,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     mode,
                     clean_field(form.get("exclude", "")),
                     clean_title(form.get("title", "")),
+                    "1" if form.get("require_stability") == "1" else "0",
                 ]
                 if not all(row[:5]):
                     raise ValueError("Pola 1–5 są wymagane.")
@@ -1876,6 +2514,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     mode,
                     clean_field(form.get("exclude", "")),
                     clean_title(form.get("title", "")),
+                    "1" if form.get("require_stability") == "1" else "0",
                 ]
                 if not all(new_row[:5]):
                     raise ValueError("Pola 1–5 są wymagane.")
@@ -1908,7 +2547,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     os.chmod(tmp_h, 0o600)
                     os.replace(tmp_h, HISTORY_FILE)
 
-                note = f"Zapisano zmiany dla: {new_row[0]}"
+                label = new_row[7] if len(new_row) > 7 and new_row[7] else new_row[0]
+                note = f"Zapisano zmiany dla: {label}"
                 if updated_hist:
                     note += f" (zaktualizowano {updated_hist} wpisów w history.log)"
                 if form.get("sync_scope") == "from_now":
