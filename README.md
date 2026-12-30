@@ -59,3 +59,17 @@ Aby małe pliki nie spowalniały kolejki, `ingest_vod.sh` dobiera pauzę między
 - `macos/launch_ingest_vod.sh` - sprawdza `/login` na `127.0.0.1:8088` i w razie potrzeby restartuje usluge `launchd` (`INGEST_LAUNCHD_LABEL`).
 - `macos/Info.plist.example` - szablon metadanych aplikacji (`1.2.0`, SemVer).
 - `macos/AppIcon.icns` - ikona zbudowana z lokalnego `macos/icon_source.png`.
+
+## Podgląd panelu (v1.2.0)
+
+### Status
+![Podgląd zakładki Status](docs/images/preview_transfer_files_status.png)
+
+### Zadania (`jobs.conf`)
+![Podgląd zakładki Zadania](docs/images/preview_transfer_files_zadania.png)
+
+### Limity (`settings.conf`)
+![Podgląd zakładki Limity](docs/images/preview_transfer_files_limity.png)
+
+### Połączenia (`rclone`)
+![Podgląd zakładki Połączenia](docs/images/preview_transfer_files_polaczenia.png)
