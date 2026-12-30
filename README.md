@@ -57,5 +57,5 @@ Aby małe pliki nie spowalniały kolejki, `ingest_vod.sh` dobiera pauzę między
 ## Skrot uruchamiajacy (macOS)
 
 - `macos/launch_ingest_vod.sh` - sprawdza `/login` na `127.0.0.1:8088` i w razie potrzeby restartuje usluge `launchd` (`INGEST_LAUNCHD_LABEL`).
-- `macos/Info.plist.example` - szablon metadanych aplikacji (`1.1.0`, SemVer).
+- `macos/Info.plist.example` - szablon metadanych aplikacji (`1.2.0`, SemVer).
 - `macos/AppIcon.icns` - ikona zbudowana z lokalnego `macos/icon_source.png`.

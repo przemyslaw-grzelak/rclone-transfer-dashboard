@@ -1,7 +1,7 @@
 ## [2026-12-30]
 
 ### Added
-- macOS launcher templates (`macos/launch_ingest_vod.sh`, `macos/Info.plist.example` v1.1.0) and universal `macos/AppIcon.icns` (built from user-provided `macos/icon_source.png`).
+- macOS launcher templates (`macos/launch_ingest_vod.sh`, `macos/Info.plist.example` v1.2.0) and universal `macos/AppIcon.icns` (built from user-provided `macos/icon_source.png`).
 - Job titles (8th column in `jobs.conf`, `clean_title`), **Nazwa** column in Status/Jobs, title and route logging in `ingest.log`.
 - Color-coded log table (`render_ingest_log_table`) with separate columns for time, status, task/route, and filename.
 - Per-remote concurrency limits (`remote_limits.json`, default `1`, per-job SHA-256 lock, per-slot progress logs) and UI card in **Limity** (`POST /settings/remote-limits`).
