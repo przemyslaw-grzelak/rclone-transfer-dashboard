@@ -1,3 +1,16 @@
+## [2026-12-30]
+
+### Added
+- Job titles (8th column in `jobs.conf`, `clean_title`), **Nazwa** column in Status/Jobs, title and route logging in `ingest.log`.
+- Color-coded log table (`render_ingest_log_table`) with separate columns for time, status, task/route, and filename.
+- Per-remote concurrency limits (`remote_limits.json`, default `1`, per-job SHA-256 lock, per-slot progress logs) and UI card in **Limity** (`POST /settings/remote-limits`).
+
+### Changed
+- Reduced `SETTLE_DELAY` from `30s` to `10s` in `ingest_vod.sh` (`SETTLE_DELAY_SMALL=3` unchanged).
+
+### Fixed
+- Fixed queue starvation in `ingest_vod.sh` when global slots (`MAX_PARALLEL_JOBS`) are full.
+
 ## [2026-12-29]
 
 ### Added

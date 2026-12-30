@@ -50,7 +50,7 @@ DEFAULT_SETTINGS = {
     "TRANSFERS": "1",
     "CHECKERS": "1",
 }
-JOBS_HEADER = "# Format: zrodlo|dst_remote|katalog_temp|katalog_docelowy|maska|tryb(flat/recursive/flatten)|wyklucz"
+JOBS_HEADER = "# Format: zrodlo|dst_remote|katalog_temp|katalog_docelowy|maska|tryb(flat/recursive/flatten)|wyklucz|tytul"
 
 # session_id -> {"csrf": str, "expires": float}
 SESSIONS: Dict[str, Dict[str, object]] = {}
@@ -217,9 +217,9 @@ def read_jobs() -> List[List[str]]:
         if not s or s.startswith("#"):
             continue
         parts = s.split("|")
-        while len(parts) < 7:
+        while len(parts) < 8:
             parts.append("")
-        jobs.append(parts[:7])
+        jobs.append(parts[:8])
     return jobs
 
 
@@ -232,10 +232,20 @@ def clean_field(val: str, max_len: int = 256) -> str:
     return val
 
 
+def clean_title(val: str) -> str:
+    cleaned = clean_field(val, 80)
+    if "[" in cleaned or "]" in cleaned:
+        raise ValueError("Nazwa zadania nie może zawierać znaków [ ani ].")
+    return cleaned
+
+
 def save_jobs(jobs: List[List[str]]) -> None:
     lines = [JOBS_HEADER]
     for j in jobs:
-        lines.append("|".join(j[:7]))
+        row = list(j[:8])
+        while len(row) < 8:
+            row.append("")
+        lines.append("|".join(row))
     backup_file(JOBS_FILE)
     tmp = JOBS_FILE.with_suffix(".conf.tmp")
     tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -274,7 +284,7 @@ def has_active_locks() -> bool:
     if LOCK_DIR.exists():
         return True
     tmp = Path("/tmp")
-    return any(tmp.glob("ingest_vod_remote_*.lock")) or any(tmp.glob("ingest_vod_slot_*.lock"))
+    return any(tmp.glob("ingest_vod_remote_*.lock")) or any(tmp.glob("ingest_vod_slot_*.lock")) or any(tmp.glob("ingest_vod_job_*.lock"))
 
 
 def get_active_processes(pattern: str) -> List[str]:
@@ -421,6 +431,16 @@ def wrap_page(
     .ok-box {{ background:#052e16; border:1px solid #16a34a; color:#86efac; }}
     .err-box {{ background:#450a0a; border:1px solid #dc2626; color:#fca5a5; }}
     .muted {{ color:#94a3b8; font-size:12px; }}
+    .log-table {{ width:100%; border-collapse:collapse; font-size:12px; }}
+    .log-table th, .log-table td {{ padding:6px 8px; border-bottom:1px solid #1e293b; vertical-align:middle; }}
+    .log-ts {{ color:#94a3b8; white-space:nowrap; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; }}
+    .log-st {{ display:inline-block; padding:2px 7px; border-radius:999px; font-size:10px; font-weight:700; letter-spacing:.04em; white-space:nowrap; }}
+    .log-st-start {{ background:#1e3a8a; color:#93c5fd; }}
+    .log-st-ok {{ background:#14532d; color:#86efac; }}
+    .log-st-info {{ background:#1e293b; color:#cbd5e1; }}
+    .log-conn-title {{ color:#38bdf8; font-weight:600; }}
+    .log-conn-route {{ color:#64748b; font-size:11px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; word-break:break-all; }}
+    .log-file {{ color:#fbbf24; font-weight:600; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; word-break:break-word; }}
     .preset-row {{ display:flex; flex-wrap:wrap; gap:5px; margin-top:6px; }}
     .preset-chip {{ display:inline-flex; align-items:center; background:#1e293b; border:1px solid #334155; border-radius:6px; overflow:hidden; }}
     .preset-chip:hover {{ border-color:#60a5fa; }}
@@ -434,7 +454,7 @@ def wrap_page(
 </head>
 <body>
   <div class="wrap">
-    <h1>Transfer Dashboard</h1>
+    <h1>Ingest VOD — Dashboard</h1>
     <div class="sub">Ostatnia aktualizacja: {now_str}</div>
     {nav_html(active_tab, logged_in, csrf)}
     {flash}
@@ -443,6 +463,104 @@ def wrap_page(
 </body>
 </html>"""
     return page.encode("utf-8")
+
+
+_LOG_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s*(.*)$")
+_LOG_TITLE_RE = re.compile(r"^\[([^\]]+)\]\s*(.*)$")
+_LOG_ROUTE_RE = re.compile(r"^(.+?)\s+\(([^(\n]*\s->\s.*)\)$")
+
+
+def _parse_log_entry(line: str) -> Dict[str, str]:
+    ts, rest = "", line.strip()
+    m = _LOG_TS_RE.match(rest)
+    if m:
+        ts, rest = m.group(1), m.group(2).strip()
+    kind = "info"
+    body = rest
+    if rest.startswith("Start transferu:"):
+        kind = "start"
+        body = rest[len("Start transferu:"):].strip()
+    elif rest.startswith("Zakończono i przeniesiono:"):
+        kind = "ok"
+        body = rest[len("Zakończono i przeniesiono:"):].strip()
+    else:
+        return {"ts": ts, "kind": kind, "title": "", "route": "", "file": rest}
+
+    title = ""
+    mt = _LOG_TITLE_RE.match(body)
+    if mt:
+        title, body = mt.group(1).strip(), mt.group(2).strip()
+
+    fname, route = body, ""
+    mr = _LOG_ROUTE_RE.match(body)
+    if mr:
+        fname = mr.group(1).strip()
+        route = mr.group(2).split(", tryb:", 1)[0].strip()
+        base_f = fname.rsplit("/", 1)[-1]
+        if base_f and route.endswith("/" + base_f):
+            route = route[: -(len(base_f) + 1)]
+    return {"ts": ts, "kind": kind, "title": title, "route": route, "file": fname}
+
+
+def render_ingest_log_table(log_lines: List[str], jobs: List[List[str]]) -> str:
+    if not log_lines:
+        return '<p class="muted">(brak wpisów)</p>'
+
+    job_titles: Dict[str, str] = {}
+    for j in jobs:
+        if len(j) >= 8 and j[7]:
+            job_titles[f"{j[0]} -> {j[1]}:{j[3]}"] = j[7]
+
+    parsed = [_parse_log_entry(l) for l in log_lines]
+    file_meta: Dict[str, Tuple[str, str]] = {}
+    for item in parsed:
+        if item["route"]:
+            title = item["title"] or job_titles.get(item["route"], "")
+            base_f = item["file"].rsplit("/", 1)[-1]
+            file_meta.setdefault(base_f, (title, item["route"]))
+
+    rows = []
+    for item in parsed:
+        ts_short = item["ts"][5:] if len(item["ts"]) == 19 else item["ts"]
+        route = item["route"]
+        title = item["title"] or (job_titles.get(route, "") if route else "")
+        if not route and item["kind"] == "ok":
+            base_f = item["file"].rsplit("/", 1)[-1]
+            if base_f in file_meta:
+                fb_title, fb_route = file_meta[base_f]
+                title = title or fb_title
+                route = fb_route
+
+        if item["kind"] == "start":
+            st_html = '<span class="log-st log-st-start">START</span>'
+        elif item["kind"] == "ok":
+            st_html = '<span class="log-st log-st-ok">OK</span>'
+        else:
+            st_html = '<span class="log-st log-st-info">INFO</span>'
+
+        if title and route:
+            conn_html = (
+                f'<div class="log-conn-title">{html.escape(title)}</div>'
+                f'<div class="log-conn-route">{html.escape(route)}</div>'
+            )
+        elif title:
+            conn_html = f'<div class="log-conn-title">{html.escape(title)}</div>'
+        elif route:
+            conn_html = f'<div class="log-conn-title">{html.escape(route)}</div>'
+        else:
+            conn_html = '<span class="muted">—</span>'
+
+        file_html = f'<span class="log-file">{html.escape(item["file"])}</span>'
+        rows.append(
+            f'<tr><td class="log-ts">{html.escape(ts_short)}</td>'
+            f'<td>{st_html}</td><td>{conn_html}</td><td>{file_html}</td></tr>'
+        )
+
+    return (
+        '<div class="table-wrap"><table class="log-table">'
+        '<thead><tr><th>Czas</th><th>Status</th><th>Zadanie / połączenie</th><th>Plik</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>'
+    )
 
 
 def build_status_page(logged_in: bool, csrf: str, msg: str, err: str) -> bytes:
@@ -499,13 +617,14 @@ def build_status_page(logged_in: bool, csrf: str, msg: str, err: str) -> bytes:
         _plabel = get_pause_label(j, _pauses)
         _badge = f' <span class="badge paused">PAUZA ({html.escape(_plabel)})</span>' if _plabel else ""
         _cls = ' class="row-paused"' if _plabel else ""
+        _tcell = f'<strong>{html.escape(j[7])}</strong>' if j[7] else '<span class="muted">—</span>'
         _jobs_tr.append(
-            f"<tr{_cls}><td>{html.escape(j[0])}{_badge}</td><td>{html.escape(j[1] + ':' + j[3])}</td>"
+            f"<tr{_cls}><td>{_tcell}{_badge}</td><td>{html.escape(j[0])}</td><td>{html.escape(j[1] + ':' + j[3])}</td>"
             f"<td>{html.escape(j[4])}</td><td>{html.escape(j[5])}</td></tr>"
         )
-    jobs_rows = "".join(_jobs_tr) or '<tr><td colspan="4">Brak aktywnych zadań w jobs.conf</td></tr>'
+    jobs_rows = "".join(_jobs_tr) or '<tr><td colspan="5">Brak aktywnych zadań w jobs.conf</td></tr>'
 
-    log_html = "\n".join(html.escape(l) for l in log_lines) or "(brak wpisów)"
+    log_table_html = render_ingest_log_table(log_lines, jobs)
     err_html = "\n".join(html.escape(l) for l in err_lines)
     err_box_class = "card err-card" if err_lines else "card"
     clear_btn = ""
@@ -535,10 +654,10 @@ def build_status_page(logged_in: bool, csrf: str, msg: str, err: str) -> bytes:
     <div class="card"><div class="label">Bieżąca operacja</div>{status_detail}</div>
     <div class="card">
       <div class="label">Kolejka zadań (jobs.conf)</div>
-      <table><thead><tr><th>Źródło</th><th>Katalog docelowy</th><th>Maska</th><th>Tryb</th></tr></thead>
+      <table><thead><tr><th>Nazwa</th><th>Źródło</th><th>Katalog docelowy</th><th>Maska</th><th>Tryb</th></tr></thead>
       <tbody>{jobs_rows}</tbody></table>
     </div>
-    <div class="card"><div class="label">Ostatnie zdarzenia (ingest.log)</div><pre>{log_html}</pre></div>
+    <div class="card"><div class="label">Ostatnie zdarzenia (ingest.log)</div>{log_table_html}</div>
     <div class="{err_box_class}"><div class="label">Błędy (ingest.err)</div>{err_content}</div>
     """
     return wrap_page("Status", body, "status", logged_in, csrf, msg, err, auto_refresh=True)
@@ -657,9 +776,11 @@ def build_jobs_page(csrf: str, msg: str = "", err: str = "") -> bytes:
                 f'<option value="1440">24h</option><option value="0">&infin;</option></select>'
                 f'<button class="btn-secondary" type="submit">Pauza</button></form>'
             )
+        _tcell = f'<strong>{html.escape(j[7])}</strong>' if j[7] else '<span class="muted">—</span>'
         rows += f"""
         <tr{_row_cls}>
-          <td>{html.escape(j[0])}{_pause_badge}</td>
+          <td>{_tcell}{_pause_badge}</td>
+          <td>{html.escape(j[0])}</td>
           <td>{html.escape(j[1])}</td>
           <td>{html.escape(j[2])}</td>
           <td>{html.escape(j[3])}</td>
@@ -676,7 +797,7 @@ def build_jobs_page(csrf: str, msg: str = "", err: str = "") -> bytes:
           </td>
         </tr>"""
     if not rows:
-        rows = '<tr><td colspan="8">Brak zadań.</td></tr>'
+        rows = '<tr><td colspan="9">Brak zadań.</td></tr>'
 
     mode_opts = "".join(f'<option value="{m}">{m}</option>' for m in ALLOWED_MODES)
     _presets = read_presets()
@@ -687,7 +808,7 @@ def build_jobs_page(csrf: str, msg: str = "", err: str = "") -> bytes:
       <div class="label">Istniejące zadania (jobs.conf)</div>
       <p class="muted">Uwaga: zmiana katalogu docelowego w jobs.conf wymaga zaktualizowania wpisów w history.log, inaczej starsze pliki zostaną pobrane ponownie.</p>
       <div class="table-wrap"><table class="jobs-table">
-        <thead><tr><th>Źródło</th><th>dst_remote</th><th>Katalog temp</th><th>Katalog docelowy</th><th>Maska</th><th>Tryb</th><th>Wyklucz</th><th>Akcja</th></tr></thead>
+        <thead><tr><th>Nazwa</th><th>Źródło</th><th>dst_remote</th><th>Katalog temp</th><th>Katalog docelowy</th><th>Maska</th><th>Tryb</th><th>Wyklucz</th><th>Akcja</th></tr></thead>
         <tbody>{rows}</tbody>
       </table></div>
     </div>
@@ -696,11 +817,12 @@ def build_jobs_page(csrf: str, msg: str = "", err: str = "") -> bytes:
       <form method="post" action="/jobs/add">
         <input type="hidden" name="csrf" value="{html.escape(csrf)}">
         <div class="form-grid">
+          <div style="grid-column:1 / -1;"><label class="muted">Nazwa / tytuł zadania (opcjonalnie)</label><input name="title" maxlength="80" placeholder="np. Provider A — pliki TS"></div>
           <div><label class="muted">Źródło (remote rclone)</label>{_build_remote_select("src_remote_base", remotes, "", include_empty=True)}</div>
           <div><label class="muted">Podkatalog źródła (opcjonalnie)</label><input id="src_subpath_input" name="src_subpath" list="src_subpath_list" placeholder="np. incoming" autocomplete="off"><datalist id="src_subpath_list"></datalist><div id="src_subpath_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
           <div><label class="muted">dst_remote</label>{_build_remote_select("dst_remote", remotes, "", include_empty=True)}</div>
-          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" placeholder="np. H/Agata/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
-          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" placeholder="np. H/Agata/history" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" placeholder="np. incoming/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" placeholder="np. incoming/ready" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
           <div><label class="muted">Maska (np. *.{{tar,TAR}})</label><input name="mask" required>{mask_presets_html}</div>
           <div><label class="muted">Tryb</label><select name="mode">{mode_opts}</select></div>
           <div><label class="muted">Wyklucz (opcjonalnie, np. t_4k/**)</label><input name="exclude">{excl_presets_html}</div>
@@ -735,11 +857,12 @@ def build_job_edit_page(index: int, csrf: str, msg: str = "", err: str = "") -> 
         <input type="hidden" name="csrf" value="{html.escape(csrf)}">
         <input type="hidden" name="index" value="{index}">
         <div class="form-grid">
+          <div style="grid-column:1 / -1;"><label class="muted">Nazwa / tytuł zadania (opcjonalnie)</label><input name="title" maxlength="80" value="{html.escape(j[7])}" placeholder="np. Provider A — pliki TS"></div>
           <div><label class="muted">Źródło (remote rclone)</label>{_build_remote_select("src_remote_base", remotes, src_base, include_empty=False)}</div>
           <div><label class="muted">Podkatalog źródła (opcjonalnie)</label><input id="src_subpath_input" name="src_subpath" list="src_subpath_list" value="{html.escape(src_sub)}" placeholder="np. incoming" autocomplete="off"><datalist id="src_subpath_list"></datalist><div id="src_subpath_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
           <div><label class="muted">dst_remote</label>{_build_remote_select("dst_remote", remotes, j[1], include_empty=False)}</div>
-          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" value="{html.escape(j[2])}" placeholder="np. H/Agata/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
-          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" value="{html.escape(j[3])}" placeholder="np. H/Agata/history" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" value="{html.escape(j[2])}" placeholder="np. incoming/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" value="{html.escape(j[3])}" placeholder="np. incoming/ready" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
           <div><label class="muted">Maska</label><input name="mask" value="{html.escape(j[4])}" required>{mask_presets_html}</div>
           <div><label class="muted">Tryb</label><select name="mode">{mode_opts}</select></div>
           <div><label class="muted">Wyklucz (opcjonalnie)</label><input name="exclude" value="{html.escape(j[6])}">{excl_presets_html}</div>
@@ -859,18 +982,114 @@ def build_remote_edit_page(name: str, csrf: str, msg: str = "", err: str = "") -
 
 
 
+REMOTE_LIMITS_FILE = BASE_DIR / "remote_limits.json"
+REMOTE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def sanitize_remote_key(src_remote: str) -> str:
+    rname = src_remote.split(":", 1)[0].strip()
+    return re.sub(r"[^A-Za-z0-9_-]", "_", rname)[:32]
+
+
+def read_remote_limits() -> Dict[str, int]:
+    if not REMOTE_LIMITS_FILE.exists():
+        return {}
+    try:
+        data = json.loads(REMOTE_LIMITS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        out: Dict[str, int] = {}
+        for k, v in data.items():
+            ks = str(k).strip()
+            if not REMOTE_KEY_RE.match(ks):
+                continue
+            try:
+                iv = int(v)
+            except Exception:
+                continue
+            if 1 <= iv <= 8:
+                out[ks] = iv
+        return out
+    except Exception:
+        return {}
+
+
+def save_remote_limits(data: Dict[str, int]) -> None:
+    clean: Dict[str, int] = {}
+    for k, v in data.items():
+        ks = str(k).strip()
+        if not REMOTE_KEY_RE.match(ks):
+            raise ValueError(f"Nieprawidłowa nazwa serwera: {ks}")
+        iv = int(v)
+        if not (1 <= iv <= 8):
+            raise ValueError(f"Limit dla {ks} musi być w zakresie 1–8.")
+        clean[ks] = iv
+    if REMOTE_LIMITS_FILE.exists():
+        backup_file(REMOTE_LIMITS_FILE)
+    tmp = REMOTE_LIMITS_FILE.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, REMOTE_LIMITS_FILE)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+
+
 def build_settings_page(csrf: str, msg: str = "", err: str = "") -> bytes:
     cfg = read_settings()
+    rlimits = read_remote_limits()
+    jobs = read_jobs()
+
+    src_counts: Dict[str, int] = {}
+    src_order = []
+    for j in jobs:
+        rk = sanitize_remote_key(j[0])
+        if rk:
+            if rk not in src_counts:
+                src_order.append(rk)
+                src_counts[rk] = 0
+            src_counts[rk] += 1
+
+    rlimit_rows = ""
+    for rk in src_order:
+        cnt = src_counts[rk]
+        cur_val = rlimits.get(rk, 1)
+        word = "zadanie" if cnt == 1 else ("zadania" if 2 <= cnt <= 4 else "zadań")
+        rlimit_rows += (
+            f'<tr>'
+            f'<td><strong>{html.escape(rk)}</strong></td>'
+            f'<td class="muted">{cnt} {word} w jobs.conf</td>'
+            f'<td style="width:140px;"><input type="number" name="rlimit_{html.escape(rk)}" '
+            f'min="1" max="8" value="{cur_val}" required></td>'
+            f'</tr>'
+        )
+    if not rlimit_rows:
+        rlimit_rows = '<tr><td colspan="3" class="muted">Brak aktywnych zadań źródłowych w jobs.conf.</td></tr>'
+
     body = f"""
     <div class="card">
-      <div class="label">Limity równoległości (settings.conf)</div>
-      <p class="muted">Z jednego serwera źródłowego (remote) idzie zawsze maksymalnie 1 zadanie. Poniższy limit określa, ile zadań z <strong>różnych</strong> serwerów źródłowych może działać jednocześnie.</p>
+      <div class="label">Limit globalny (settings.conf)</div>
+      <p class="muted">Określa łączną maksymalną liczbę równoległych pobrań na serwerze ze wszystkich źródeł razem.</p>
       <form method="post" action="/settings/save">
         <input type="hidden" name="csrf" value="{html.escape(csrf)}">
         <div class="form-grid">
-          <div><label class="muted">Maks. równoległych pobrań z różnych serwerów (1–8)</label><input type="number" name="MAX_PARALLEL_JOBS" min="1" max="8" value="{html.escape(cfg["MAX_PARALLEL_JOBS"])}" required></div>
+          <div><label class="muted">Maks. równoległych pobrań łącznie (1–8)</label><input type="number" name="MAX_PARALLEL_JOBS" min="1" max="8" value="{html.escape(cfg["MAX_PARALLEL_JOBS"])}" required></div>
         </div>
-        <button class="btn" type="submit">Zapisz limit</button>
+        <button class="btn" type="submit">Zapisz limit globalny</button>
+      </form>
+    </div>
+    <div class="card">
+      <div class="label">Limity per serwer źródłowy (remote_limits.json)</div>
+      <p class="muted">Domyślnie dla każdego serwera źródłowego idzie <strong>1</strong> zadanie naraz (bezpieczne dla zewnętrznych FTP). Dla własnego serwera FTP (np. <code>internal_ftp</code>) możesz zwiększyć limit, aby duże pliki nie blokowały mniejszych zadań.</p>
+      <form method="post" action="/settings/remote-limits">
+        <input type="hidden" name="csrf" value="{html.escape(csrf)}">
+        <div class="table-wrap"><table>
+          <thead><tr><th>Serwer źródłowy (remote)</th><th>Zadania</th><th>Maks. równolegle (1–8)</th></tr></thead>
+          <tbody>{rlimit_rows}</tbody>
+        </table></div>
+        <div style="margin-top:12px;"><button class="btn" type="submit">Zapisz limity serwerów</button></div>
       </form>
     </div>
     """
@@ -1575,6 +1794,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._redirect("/settings?err=" + quote(str(e)))
             return
 
+        if parsed.path == "/settings/remote-limits":
+            try:
+                allowed_remotes = {sanitize_remote_key(j[0]) for j in read_jobs() if sanitize_remote_key(j[0])}
+                updated = read_remote_limits()
+                changed = 0
+                for key, raw_val in form.items():
+                    if not key.startswith("rlimit_"):
+                        continue
+                    rk = key[len("rlimit_"):].strip()
+                    if not REMOTE_KEY_RE.match(rk) or rk not in allowed_remotes:
+                        raise ValueError(f"Niedozwolony serwer źródłowy: {rk}")
+                    vstr = raw_val.strip()
+                    if not INT_RE.match(vstr) or not (1 <= int(vstr) <= 8):
+                        raise ValueError(f"Nieprawidłowy limit dla {rk} (zakres 1–8).")
+                    updated[rk] = int(vstr)
+                    changed += 1
+                if changed == 0:
+                    raise ValueError("Brak danych limitów do zapisania.")
+                save_remote_limits(updated)
+                self._redirect("/settings?msg=" + quote("Zapisano limity per serwer źródłowy."))
+            except Exception as e:
+                self._redirect("/settings?err=" + quote(str(e)))
+            return
+
         if parsed.path == "/jobs/add":
             try:
                 mode = form.get("mode", "flat")
@@ -1591,6 +1834,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     clean_field(form.get("mask", "")),
                     mode,
                     clean_field(form.get("exclude", "")),
+                    clean_title(form.get("title", "")),
                 ]
                 if not all(row[:5]):
                     raise ValueError("Pola 1–5 są wymagane.")
@@ -1631,6 +1875,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     clean_field(form.get("mask", "")),
                     mode,
                     clean_field(form.get("exclude", "")),
+                    clean_title(form.get("title", "")),
                 ]
                 if not all(new_row[:5]):
                     raise ValueError("Pola 1–5 są wymagane.")
