@@ -19,3 +19,4 @@ settings.conf
 __pycache__/
 *.pyc
 .DS_Store
+macos/icon_source.png
