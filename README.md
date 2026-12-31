@@ -4,10 +4,10 @@ Lekki panel WWW w Pythonie 3 (bez zewnętrznych zależności) wraz ze skryptem r
 
 ## Możliwości
 
-- **Panel statusu (`/`)** — podgląd bieżącego etapu pracy w rozdzielonych stanach (`SKANOWANIE`, `TRANSFER`, `PRZENOSZENIE`, `OCZEKIWANIE (SETTLE)`), pasków postępu aktywnych transferów równoległych, oznaczonych pauz (`PAUZA`) oraz karty oczekujących na stabilizację (`pending_stability.json`).
-- **Historia zdarzeń (`ingest.log`)** — kolorowa tabela zdarzeń (`render_ingest_log_table`) z podziałem na kolumny czasu, statusu (`START` / `OK` / `INFO`), zadania/połączenia oraz nazwy pliku, a także wyszukiwarka i stronicowanie (`q`, `job`, `page`).
+- **Panel statusu (`/`)** — podgląd bieżącego etapu pracy w rozdzielonych stanach (`SKANOWANIE`, `TRANSFER`, `PRZENOSZENIE`, `OCZEKIWANIE (SETTLE)`), pasków postępu aktywnych transferów równoległych, oznaczonych pauz (`PAUZA`), płynnego licznika odliczania do kolejnego sprawdzenia (`/status.js`) oraz karty oczekujących na stabilizację (`pending_stability.json`) wyświetlanej nad historią zdarzeń.
+- **Historia zdarzeń (`ingest.log`)** — kolorowa tabela zdarzeń (`render_ingest_log_table`) z podziałem na kolumny czasu, statusu (`START` / `OK` / `INFO`), zadania/połączenia oraz nazwy pliku z czytelnym rozmiarem, a także wyszukiwarka, stronicowanie (`q`, `job`, `page`) i odfiltrowanie historycznych wpisów oczekiwania na stabilizację z głównej tabeli.
 - **Czytelna tabela błędów (`ingest.err`)** — automatyczne parsowanie wpisów JSON z `rclone` i tekstowych komunikatów skryptu na kolumny **Czas**, **Poziom**, **Plik / cel**, **Stan pliku** i **Opis błędu**, deduplikacja wpisów oraz filtrowanie linii `Attempt 1/1 failed with`.
-- **Korelacja błędów z `history.log` i akcje selektywne** — kolumna **Stan pliku** (`POBRANY PÓŹNIEJ` / `BRAK W HISTORII`, z pomijaniem sufiksów tymczasowych `.<hex>.partial` i `.part`), przycisk **Sprzątaj rozwiązane** (`POST /clear-resolved-errors`) usuwający wyłącznie błędy plików już pobranych oraz przycisk **Ponów** (`POST /retry-error`) resetujący `next_try_ts` w `retry_queue.json` dla wpisów `BRAK W HISTORII`.
+- **Korelacja błędów z `history.log` i akcje selektywne** — kolumna **Stan pliku** (`POBRANY PÓŹNIEJ` / `BRAK W HISTORII`, z korelacją timestampów `history.log` i `retry_queue.json` oraz pomijaniem sufiksów tymczasowych `.<hex>.partial` i `.part`), automatyczne ukrywanie rozwiązanych błędów i czerwonej karty przy braku aktywnych problemów, przycisk **Sprzątaj rozwiązane** (`POST /clear-resolved-errors`) oraz przycisk **Ponów** (`POST /retry-error`).
 - **Zarządzanie zadaniami (`jobs.conf`, 9 kolumn)** — dodawanie, edycja i usuwanie zadań w responsywnej tabeli (tryby: `flat`, `recursive`, `flatten`, wykluczanie wzorców), z opcjonalnym tytułem zadania (8. kolumna `title`) oraz przełącznikiem stabilności pliku (9. kolumna `require_stability`: `1` = `2 skany`, `0` = `Od razu`).
 - **Wybór połączeń i podpowiedzi katalogów zdalnych** — listy połączeń `rclone` oraz podpowiedzi katalogów zdalnych (`<datalist>`) dla pól źródła, `katalog_temp` i `katalog_docelowy` (`/api/remote-dirs`, `/jobs.js`).
 - **Indeksowanie już obecnych plików (`seed_history_for_job`)** — opcja wstępnego zapisania istniejących plików źródłowych do `history.log`, zapobiegająca ich ponownemu pobraniu przy starcie nowego zadania.
@@ -63,7 +63,7 @@ zrodlo|dst_remote|katalog_temp|katalog_docelowy|maska|tryb|wyklucz|tytul|require
 ## Bezpieczeństwo
 
 - Hasła weryfikowane przez `PBKDF2-HMAC-SHA256`, sesje `HttpOnly` + `SameSite=Strict`, token CSRF dla wszystkich akcji zapisu (w tym `/jobs/pause`, `/jobs/resume`, `/api/presets/delete`, `/settings/remote-limits`, `/clear-resolved-errors`, `/retry-error`).
-- CSP (`default-src 'self'`) bez inline JavaScript — logika interfejsu serwowana z `/jobs.js`.
+- CSP (`default-src 'self'`) bez inline JavaScript — logika interfejsu serwowana wyłącznie z `/jobs.js` i `/status.js`.
 - Zakładka **Połączenia (rclone)** i powiązane endpointy są ograniczone wyłącznie do połączeń lokalnych (`127.0.0.1` / `::1`).
 - Atomowy zapis plików konfiguracyjnych i stanu z uprawnieniami `0600` oraz kopiami zapasowymi w `backups/`.
 
