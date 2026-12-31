@@ -1,3 +1,19 @@
+## [2026-12-31] - v1.3.1
+
+### Added
+- **Next-scan countdown timer** on the **Status** page served via external `/status.js` (preserves strict `CSP: default-src 'self'`).
+- **Human-readable file sizes** displayed next to filenames in the **Status** event log table.
+
+### Changed
+- **Status page layout & clarity**:
+  - moved **Pending stability** card above **Recent events**,
+  - filtered historical `Oczekuje na stabilizacje rozmiaru:` entries out of the main event log table (including pagination counts),
+  - auto-hides resolved errors and hides the red error card when no active errors or retries remain.
+
+### Fixed
+- Correlated `ingest.err` entries with `history.log` timestamps and `retry_queue.json` to prevent false "downloaded later" badges on files currently awaiting retry.
+- Fixed `pending_stability.json` permissions (`0600`) and stability state persistence in `ingest_vod.sh`.
+
 ## [2026-12-30] - v1.3.0
 
 ### Added

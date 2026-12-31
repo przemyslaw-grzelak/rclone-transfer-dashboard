@@ -104,7 +104,8 @@ PYEOF
 }
 
 state_cmd() {
-  /usr/bin/python3 - "$STABILITY_FILE" "$RETRY_FILE" "$STATE_LOCK" "$@" <<'PYEOF'
+  local py_src
+  IFS= read -r -d '' py_src <<'PYEOF' || true
 import fcntl
 import json
 import os
@@ -132,6 +133,11 @@ def save_json(path: Path, data: dict) -> None:
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.chmod(tmp, 0o600)
+    if os.geteuid() == 0:
+        try:
+            pst = path.parent.stat(); os.chown(tmp, pst.st_uid, pst.st_gid)
+        except Exception:
+            pass
     os.replace(tmp, path)
 
 lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -221,6 +227,7 @@ with open(lock_path, "a+") as lf:
         if changed:
             save_json(stab_path, st)
 PYEOF
+  /usr/bin/python3 -c "$py_src" "$STABILITY_FILE" "$RETRY_FILE" "$STATE_LOCK" "$@"
 }
 
 process_job() {
@@ -293,7 +300,6 @@ process_job() {
     if [[ "$req_stability" == "1" ]]; then
       stab_state="$(state_cmd check_stability "$item_key" "$fsize" "$fmtime" 2>/dev/null || echo STABLE)"
       if [[ "$stab_state" != "STABLE" ]]; then
-        log_info "Oczekuje na stabilizację rozmiaru: $fname (${fsize} B, ${src_remote})"
         continue
       fi
     fi
@@ -359,6 +365,15 @@ process_job() {
 }
 
 mkdir -p "$BASE_DIR"
+(
+  umask 077
+  ts_tmp="${BASE_DIR}/last_scan.ts.tmp.$$"
+  date +%s > "$ts_tmp"
+  if (( EUID == 0 )); then
+    /usr/bin/python3 -c 'import os,sys; s=os.stat(sys.argv[1]); os.chown(sys.argv[2], s.st_uid, s.st_gid)' "$BASE_DIR" "$ts_tmp" 2>/dev/null || true
+  fi
+  mv -f "$ts_tmp" "${BASE_DIR}/last_scan.ts"
+)
 touch "$HISTORY_FILE"
 load_settings
 

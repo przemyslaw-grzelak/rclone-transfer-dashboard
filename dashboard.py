@@ -26,6 +26,8 @@ HISTORY_FILE = BASE_DIR / "history.log"
 PROGRESS_LOG = BASE_DIR / "progress.log"
 OUT_LOG = BASE_DIR / "ingest.log"
 ERR_LOG = BASE_DIR / "ingest.err"
+LAST_SCAN_FILE = BASE_DIR / "last_scan.ts"
+SCAN_INTERVAL_SEC = 300
 ERR_OFFSET_FILE = BASE_DIR / ".err_offset"
 AUTH_FILE = BASE_DIR / ".panel_auth"
 LOCK_DIR = Path("/tmp/ingest_vod.lock")
@@ -504,6 +506,59 @@ def _parse_log_entry(line: str) -> Dict[str, str]:
     return {"ts": ts, "kind": kind, "title": title, "route": route, "file": fname}
 
 
+_STABILITY_SIZE_RE = re.compile(r"Oczekuje na stabilizację rozmiaru:\s+.+?\s+\((\d+)\s*B\b")
+
+
+def _fmt_human_size(num_bytes: int) -> str:
+    if num_bytes < 0:
+        return ""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    val = float(num_bytes)
+    for unit in ("KB", "MB", "GB", "TB"):
+        val /= 1024.0
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}" if unit in ("KB", "MB") else f"{val:.2f} {unit}"
+    return f"{num_bytes} B"
+
+
+def _load_history_sizes() -> Dict[str, int]:
+    sizes: Dict[str, int] = {}
+    if not HISTORY_FILE.exists():
+        return sizes
+    try:
+        with HISTORY_FILE.open("r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                parts = raw.strip().split("|")
+                if len(parts) < 4:
+                    continue
+                fname = parts[2].rsplit("/", 1)[-1].strip()
+                sz_str = parts[3].strip()
+                if fname and sz_str.isdigit():
+                    sizes[fname] = int(sz_str)
+    except Exception:
+        return sizes
+    return sizes
+
+
+def _extract_log_size_badge(item: Dict[str, str], history_sizes: Dict[str, int]) -> str:
+    size_bytes = -1
+    if item["kind"] == "info":
+        m = _STABILITY_SIZE_RE.search(item["file"])
+        if m:
+            size_bytes = int(m.group(1))
+    else:
+        base_f = item["file"].rsplit("/", 1)[-1].strip()
+        if base_f in history_sizes:
+            size_bytes = history_sizes[base_f]
+    if size_bytes < 0:
+        return ""
+    return (
+        f'<span class="muted" style="margin-right:6px;font-variant-numeric:tabular-nums;">'
+        f'[{html.escape(_fmt_human_size(size_bytes))}]</span>'
+    )
+
+
 def render_ingest_log_table(log_lines: List[str], jobs: List[List[str]]) -> str:
     if not log_lines:
         return '<p class="muted">(brak wpisów)</p>'
@@ -514,6 +569,7 @@ def render_ingest_log_table(log_lines: List[str], jobs: List[List[str]]) -> str:
             job_titles[f"{j[0]} -> {j[1]}:{j[3]}"] = j[7]
 
     parsed = [_parse_log_entry(l) for l in log_lines]
+    history_sizes = _load_history_sizes()
     file_meta: Dict[str, Tuple[str, str]] = {}
     for item in parsed:
         if item["route"]:
@@ -552,7 +608,7 @@ def render_ingest_log_table(log_lines: List[str], jobs: List[List[str]]) -> str:
         else:
             conn_html = '<span class="muted">—</span>'
 
-        file_html = f'<span class="log-file">{html.escape(item["file"])}</span>'
+        file_html = _extract_log_size_badge(item, history_sizes) + f'<span class="log-file">{html.escape(item["file"])}</span>'
         rows.append(
             f'<tr><td class="log-ts">{html.escape(ts_short)}</td>'
             f'<td>{st_html}</td><td>{conn_html}</td><td>{file_html}</td></tr>'
@@ -589,6 +645,7 @@ def render_ingest_log_table_filtered(
             job_options.append(opt_label)
 
     parsed = [_parse_log_entry(l) for l in log_lines]
+    history_sizes = _load_history_sizes()
     file_meta: Dict[str, Tuple[str, str]] = {}
     for item in parsed:
         if item["route"]:
@@ -670,7 +727,7 @@ def render_ingest_log_table_filtered(
         else:
             conn_html = '<span class="muted">—</span>'
 
-        file_html = f'<span class="log-file">{html.escape(item["file"])}</span>'
+        file_html = _extract_log_size_badge(item, history_sizes) + f'<span class="log-file">{html.escape(item["file"])}</span>'
         rows.append(
             f'<tr><td class="log-ts">{html.escape(ts_short)}</td>'
             f'<td>{st_html}</td><td>{conn_html}</td><td>{file_html}</td></tr>'
@@ -712,6 +769,77 @@ def render_ingest_log_table_filtered(
         '<thead><tr><th>Czas</th><th>Status</th><th>Zadanie / połączenie</th><th>Plik</th></tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table></div>'
         + pager_html
+    )
+
+
+STATUS_JS_PAYLOAD = """(function(){
+  var el = document.getElementById('next-scan-countdown');
+  if (!el) return;
+  var rem = parseInt(el.getAttribute('data-remaining') || '', 10);
+  if (isNaN(rem) || rem < 0) return;
+  var targetMs = Date.now() + rem * 1000;
+
+  function render() {
+    var left = Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
+    if (left <= 0) {
+      el.textContent = 'Kolejne sprawdzenie: uruchamianie…';
+      return false;
+    }
+    var m = Math.floor(left / 60);
+    var s = left % 60;
+    var mm = (m < 10 ? '0' : '') + m;
+    var ss = (s < 10 ? '0' : '') + s;
+    el.textContent = 'Kolejne sprawdzenie za: ' + mm + ':' + ss;
+    return true;
+  }
+
+  if (render()) {
+    var timer = setInterval(function() {
+      if (!render()) clearInterval(timer);
+    }, 1000);
+  }
+})();
+""".encode("utf-8")
+
+
+def read_next_scan_remaining(
+    path: Path = LAST_SCAN_FILE,
+    interval_sec: int = SCAN_INTERVAL_SEC,
+    now_ts: Optional[int] = None,
+) -> Optional[int]:
+    if not path.exists():
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw.isdigit():
+            return None
+        last_ts = int(raw)
+        if last_ts <= 0:
+            return None
+        cur = int(time.time()) if now_ts is None else int(now_ts)
+        elapsed = max(0, cur - last_ts)
+        return max(0, interval_sec - elapsed)
+    except Exception:
+        return None
+
+
+def render_next_scan_html() -> str:
+    rem = read_next_scan_remaining()
+    if rem is None:
+        return '<span class="muted" style="margin-left:10px;">Kolejne sprawdzenie: oczekiwanie na zapis cyklu…</span>'
+    if rem <= 0:
+        return (
+            '<span id="next-scan-countdown" class="muted" data-remaining="0" '
+            'style="margin-left:10px;font-variant-numeric:tabular-nums;">'
+            'Kolejne sprawdzenie: uruchamianie…</span>'
+            '<script src="/status.js" defer></script>'
+        )
+    mm, ss = divmod(rem, 60)
+    return (
+        f'<span id="next-scan-countdown" class="muted" data-remaining="{rem}" '
+        f'style="margin-left:10px;font-variant-numeric:tabular-nums;">'
+        f'Kolejne sprawdzenie za: {mm:02d}:{ss:02d}</span>'
+        f'<script src="/status.js" defer></script>'
     )
 
 
@@ -757,10 +885,10 @@ def build_status_page(logged_in: bool, csrf: str, msg: str, err: str, log_q: str
             status_badge = '<span class="badge running">OCZEKIWANIE (SETTLE)</span>'
             status_detail = "Blokada aktywna — trwa pauza SETTLE_DELAY lub przygotowanie kolejnego zadania."
     else:
-        status_badge = '<span class="badge idle">OCZEKUJE (CYKL CO 5 MIN)</span>'
+        status_badge = '<span class="badge idle">OCZEKUJE (CYKL CO 5 MIN)</span>' + render_next_scan_html()
         status_detail = (
             f'Brak aktywnego transferu. Limit równoległy: {html.escape(cfg["MAX_PARALLEL_JOBS"])} · '
-            f'Limiter TPS: {lim_state} ({html.escape(cfg["TPSLIMIT"])}/{html.escape(cfg["TPSLIMIT_BURST"])})'
+            f'Limity per serwer: {lim_state}'
         )
 
     _pauses = read_pauses()
@@ -777,35 +905,35 @@ def build_status_page(logged_in: bool, csrf: str, msg: str, err: str, log_q: str
         )
     jobs_rows = "".join(_jobs_tr) or '<tr><td colspan="6">Brak aktywnych zadań w jobs.conf</td></tr>'
 
-    log_table_html = render_ingest_log_table_filtered(log_lines, jobs, log_q=log_q, log_job=log_job, log_page=log_page, per_page=25)
-    err_html = "\n".join(html.escape(l) for l in err_lines)
-    err_table_html = render_errors_table_html(err_lines, logged_in=logged_in, csrf=csrf)
-    err_box_class = "card err-card" if err_lines else "card"
+    log_lines_display = [l for l in log_lines if "Oczekuje na stabilizację rozmiaru:" not in l]
+    log_table_html = render_ingest_log_table_filtered(log_lines_display, jobs, log_q=log_q, log_job=log_job, log_page=log_page, per_page=25)
+    unresolved_err_lines = _filter_unresolved_err_lines(err_lines)
+    err_table_html = render_errors_table_html(unresolved_err_lines, logged_in=logged_in, csrf=csrf) if unresolved_err_lines else ""
     clear_btn = ""
-    if err_lines and logged_in:
+    if unresolved_err_lines and logged_in:
         clear_btn = (
             f'<form method="post" action="/clear-errors" style="display:inline;">'
             f'<input type="hidden" name="csrf" value="{html.escape(csrf)}">'
-            f'<button class="btn-secondary" type="submit">Wyczyść błędy</button></form> '
-            f'<form method="post" action="/clear-resolved-errors" style="display:inline;">'
-            f'<input type="hidden" name="csrf" value="{html.escape(csrf)}">'
-            f'<button class="btn-secondary" type="submit">Sprzątaj rozwiązane</button></form>'
+            f'<button class="btn-secondary" type="submit">Wyczyść błędy</button></form>'
         )
-    elif err_lines:
+    elif unresolved_err_lines:
         clear_btn = '<a class="btn-secondary" href="/login">Zaloguj, aby wyczyścić</a>'
 
     err_content = (
         f'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
         f'<span style="color:#f87171;font-size:12px;">Nowe wpisy błędów</span>{clear_btn}</div>'
         f"{err_table_html}"
-        if err_lines
-        else '<p class="ok">Brak nowych błędów w ingest.err</p>'
+        if unresolved_err_lines
+        else ""
     )
 
     pending_stab_html = render_pending_stability_html() if logged_in else ""
     retry_table_html, _retry_cnt = render_retry_table_html(csrf) if logged_in else ("", 0)
-    if _retry_cnt > 0:
-        err_box_class = "card err-card"
+    err_card_html = (
+        f'<div class="card err-card"><div class="label">Kolejka ponowień i błędy</div>{retry_table_html}{err_content}</div>'
+        if (unresolved_err_lines or _retry_cnt > 0)
+        else ""
+    )
     body = f"""
     <div class="grid">
       <div class="card"><div class="label">Status</div>{status_badge}</div>
@@ -818,9 +946,9 @@ def build_status_page(logged_in: bool, csrf: str, msg: str, err: str, log_q: str
       <table><thead><tr><th>Nazwa</th><th>Źródło</th><th>Katalog docelowy</th><th>Maska</th><th>Tryb</th><th>Stabilność</th></tr></thead>
       <tbody>{jobs_rows}</tbody></table>
     </div>
-    <div class="card"><div class="label">Ostatnie zdarzenia (ingest.log)</div>{log_table_html}</div>
     <div class="card"><div class="label">Oczekujące na stabilizację (pending_stability)</div>{pending_stab_html}</div>
-    <div class="{err_box_class}"><div class="label">Kolejka ponowień i błędy</div>{retry_table_html}{err_content}</div>
+    <div class="card"><div class="label">Ostatnie zdarzenia (ingest.log)</div>{log_table_html}</div>
+    {err_card_html}
     """
     return wrap_page("Status", body, "status", logged_in, csrf, msg, err, auto_refresh=(not (log_q or log_job or log_page > 1)))
 
@@ -980,12 +1108,12 @@ def build_jobs_page(csrf: str, msg: str = "", err: str = "") -> bytes:
       <form method="post" action="/jobs/add">
         <input type="hidden" name="csrf" value="{html.escape(csrf)}">
         <div class="form-grid">
-          <div style="grid-column:1 / -1;"><label class="muted">Nazwa / tytuł zadania (opcjonalnie)</label><input name="title" maxlength="80" placeholder="np. Dostawca A — materiały"></div>
+          <div style="grid-column:1 / -1;"><label class="muted">Nazwa / tytuł zadania (opcjonalnie)</label><input name="title" maxlength="80" placeholder="np. Provider A — pliki TS"></div>
           <div><label class="muted">Źródło (remote rclone)</label>{_build_remote_select("src_remote_base", remotes, "", include_empty=True)}</div>
           <div><label class="muted">Podkatalog źródła (opcjonalnie)</label><input id="src_subpath_input" name="src_subpath" list="src_subpath_list" placeholder="np. incoming" autocomplete="off"><datalist id="src_subpath_list"></datalist><div id="src_subpath_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
           <div><label class="muted">dst_remote</label>{_build_remote_select("dst_remote", remotes, "", include_empty=True)}</div>
-          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" placeholder="np. H/Agata/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
-          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" placeholder="np. H/Agata/history" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" placeholder="np. D/Provider/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" placeholder="np. D/Provider/archive" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
           <div><label class="muted">Maska (np. *.{{tar,TAR}})</label><input name="mask" required>{mask_presets_html}</div>
           <div><label class="muted">Tryb</label><select name="mode">{mode_opts}</select></div>
           <div><label class="muted">Wyklucz (opcjonalnie, np. t_4k/**)</label><input name="exclude">{excl_presets_html}</div>
@@ -1022,12 +1150,12 @@ def build_job_edit_page(index: int, csrf: str, msg: str = "", err: str = "") -> 
         <input type="hidden" name="csrf" value="{html.escape(csrf)}">
         <input type="hidden" name="index" value="{index}">
         <div class="form-grid">
-          <div style="grid-column:1 / -1;"><label class="muted">Nazwa / tytuł zadania (opcjonalnie)</label><input name="title" maxlength="80" value="{html.escape(j[7])}" placeholder="np. Dostawca A — materiały"></div>
+          <div style="grid-column:1 / -1;"><label class="muted">Nazwa / tytuł zadania (opcjonalnie)</label><input name="title" maxlength="80" value="{html.escape(j[7])}" placeholder="np. Provider A — pliki TS"></div>
           <div><label class="muted">Źródło (remote rclone)</label>{_build_remote_select("src_remote_base", remotes, src_base, include_empty=False)}</div>
           <div><label class="muted">Podkatalog źródła (opcjonalnie)</label><input id="src_subpath_input" name="src_subpath" list="src_subpath_list" value="{html.escape(src_sub)}" placeholder="np. incoming" autocomplete="off"><datalist id="src_subpath_list"></datalist><div id="src_subpath_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
           <div><label class="muted">dst_remote</label>{_build_remote_select("dst_remote", remotes, j[1], include_empty=False)}</div>
-          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" value="{html.escape(j[2])}" placeholder="np. H/Agata/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
-          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" value="{html.escape(j[3])}" placeholder="np. H/Agata/history" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog temp</label><input id="dest_temp_input" name="dest_temp" list="dest_temp_list" value="{html.escape(j[2])}" placeholder="np. D/Provider/temp" autocomplete="off" required><datalist id="dest_temp_list"></datalist><div id="dest_temp_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
+          <div><label class="muted">Katalog docelowy</label><input id="dest_final_input" name="dest_final" list="dest_final_list" value="{html.escape(j[3])}" placeholder="np. D/Provider/archive" autocomplete="off" required><datalist id="dest_final_list"></datalist><div id="dest_final_status" class="muted" style="font-size:11px;margin-top:4px;"></div></div>
           <div><label class="muted">Maska</label><input name="mask" value="{html.escape(j[4])}" required>{mask_presets_html}</div>
           <div><label class="muted">Tryb</label><select name="mode">{mode_opts}</select></div>
           <div><label class="muted">Wyklucz (opcjonalnie)</label><input name="exclude" value="{html.escape(j[6])}">{excl_presets_html}</div>
@@ -1237,7 +1365,7 @@ def build_settings_page(csrf: str, msg: str = "", err: str = "") -> bytes:
     body = f"""
     <div class="card">
       <div class="label">Limit globalny (settings.conf)</div>
-      <p class="muted">Określa łączną maksymalną liczbę równoległych pobrań na MaczekVOD ze wszystkich serwerów razem.</p>
+      <p class="muted">Określa łączną maksymalną liczbę równoległych pobrań na serwerze ze wszystkich źródeł razem.</p>
       <form method="post" action="/settings/save">
         <input type="hidden" name="csrf" value="{html.escape(csrf)}">
         <div class="form-grid">
@@ -1248,7 +1376,7 @@ def build_settings_page(csrf: str, msg: str = "", err: str = "") -> bytes:
     </div>
     <div class="card">
       <div class="label">Limity per serwer źródłowy (remote_limits.json)</div>
-      <p class="muted">Domyślnie dla każdego serwera źródłowego idzie <strong>1</strong> zadanie naraz (bezpieczne dla zewnętrznych FTP, np. C+). Dla własnego FTP (np. <code>toya_ftp</code>) możesz zwiększyć limit, aby duże pliki nie blokowały mniejszych zadań.</p>
+      <p class="muted">Domyślnie dla każdego serwera źródłowego idzie <strong>1</strong> zadanie naraz (bezpieczne dla zewnętrznych FTP). Dla własnego serwera FTP (np. <code>internal_ftp</code>) możesz zwiększyć limit, aby duże pliki nie blokowały mniejszych zadań.</p>
       <form method="post" action="/settings/remote-limits">
         <input type="hidden" name="csrf" value="{html.escape(csrf)}">
         <div class="table-wrap"><table>
@@ -1866,10 +1994,126 @@ def _load_history_basenames() -> set:
     return names
 
 
+_ERR_TRANSFER_FILE_RE = re.compile(r"Błąd transferu[^:]*:\s*([^\s]+)")
+_OK_LOG_LINE_RE = re.compile(
+    r"^\[([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})\]\s*"
+    r"Zakończono i przeniesiono:\s*(?:\[[^\]]+\]\s*)?([^\s(]+)"
+)
+
+
+def _clean_partial_basename(target: str) -> str:
+    base = target.rsplit("/", 1)[-1].strip()
+    base = re.sub(r"\.[0-9a-fA-F]{6,12}\.partial$", "", base)
+    base = re.sub(r"\.part$", "", base)
+    return base
+
+
+def _load_latest_ok_ts_by_basename(log_path: Path = OUT_LOG) -> Dict[str, str]:
+    latest: Dict[str, str] = {}
+    if not log_path.exists():
+        return latest
+    try:
+        for raw in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = _OK_LOG_LINE_RE.match(raw.strip())
+            if not m:
+                continue
+            ts_val, fname = m.group(1), m.group(2).rsplit("/", 1)[-1].strip()
+            if fname and (fname not in latest or ts_val > latest[fname]):
+                latest[fname] = ts_val
+    except Exception:
+        return latest
+    return latest
+
+
+def _load_retry_status_by_basename() -> Dict[str, str]:
+    status_map: Dict[str, str] = {}
+    try:
+        rq = read_retry_queue()
+    except Exception:
+        return status_map
+    for item in rq.values():
+        if not isinstance(item, dict):
+            continue
+        fname = str(item.get("file") or "").rsplit("/", 1)[-1].strip()
+        if not fname:
+            continue
+        st = str(item.get("status") or "retrying")
+        if status_map.get(fname) != "requires_attention":
+            status_map[fname] = st
+    return status_map
+
+
+def _extract_err_meta(raw_line: str) -> Tuple[str, str]:
+    line = raw_line.strip()
+    if not line:
+        return ("", "")
+    ts_str = ""
+    target = ""
+    if line.startswith("{") and line.endswith("}"):
+        try:
+            obj = json.loads(line)
+            t_raw = str(obj.get("time") or "")
+            ts_str = t_raw[:19].replace("T", " ") if len(t_raw) >= 19 else ""
+            target = str(obj.get("object") or "")
+        except Exception:
+            return ("", "")
+    else:
+        m = re.match(r"^\[([0-9\-:\s]{16,19})\]\s*[A-ZĄĆĘŁŃÓŚŹŻa-ząćęłńóśźż_]+:\s*(.*)$", line)
+        body = m.group(2).strip() if m else line
+        if m:
+            ts_str = m.group(1).strip()
+        m_file = re.search(r"pliku\s+(\S+)", body)
+        if m_file:
+            target = m_file.group(1)
+        else:
+            m_tr = _ERR_TRANSFER_FILE_RE.search(body)
+            if m_tr:
+                target = m_tr.group(1)
+    if not target:
+        return (ts_str, "")
+    return (ts_str, _clean_partial_basename(target))
+
+
+def _is_error_resolved_after(base_clean: str, err_ts: str, retry_map: Dict[str, str], ok_ts_map: Dict[str, str]) -> bool:
+    if not base_clean or base_clean in retry_map:
+        return False
+    ok_ts = ok_ts_map.get(base_clean, "")
+    if not ok_ts:
+        return False
+    if err_ts and len(err_ts) == 19:
+        return ok_ts >= err_ts
+    return True
+
+
+def _filter_unresolved_err_lines(err_lines: List[str]) -> List[str]:
+    if not err_lines:
+        return []
+    retry_map = _load_retry_status_by_basename()
+    ok_ts_map = _load_latest_ok_ts_by_basename()
+    unresolved: List[str] = []
+    for raw in err_lines:
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+                if "Attempt 1/1 failed with" in str(obj.get("msg") or ""):
+                    continue
+            except Exception:
+                pass
+        err_ts, base = _extract_err_meta(s)
+        if _is_error_resolved_after(base, err_ts, retry_map, ok_ts_map):
+            continue
+        unresolved.append(raw)
+    return unresolved
+
+
 def render_errors_table_html(err_lines: List[str], logged_in: bool = False, csrf: str = "") -> str:
     if not err_lines:
         return ""
-    history_names = _load_history_basenames()
+    retry_map = _load_retry_status_by_basename()
+    ok_ts_map = _load_latest_ok_ts_by_basename()
     rows = []
     seen = set()
     for raw in err_lines:
@@ -1908,6 +2152,10 @@ def render_errors_table_html(err_lines: List[str], logged_in: bool = False, csrf
                 m_file = re.search(r"pliku\s+(\S+)", body)
                 if m_file:
                     target = m_file.group(1)
+                else:
+                    m_tr = _ERR_TRANSFER_FILE_RE.search(body)
+                    if m_tr:
+                        target = m_tr.group(1)
                 detail = _humanize_err_msg(body)
 
         if level in ("BŁĄD", "ERROR", "RCLONE"):
@@ -1915,24 +2163,28 @@ def render_errors_table_html(err_lines: List[str], logged_in: bool = False, csrf
         else:
             lvl_badge = '<span class="badge" style="background:#78350f;color:#fde68a;">' + html.escape(level) + '</span>'
 
-        base_name = target.rsplit("/", 1)[-1]
-        base_clean = re.sub(r"\.[0-9a-fA-F]{6,12}\.partial$", "", base_name)
-        base_clean = re.sub(r"\.part$", "", base_clean)
-        if target != "—" and base_clean in history_names:
-            file_state = '<span class="badge" style="background:#14532d;color:#86efac;">POBRANY PÓŹNIEJ</span>'
-        elif target != "—":
-            retry_btn = ""
-            if logged_in and csrf:
-                retry_btn = (
-                    ' <form method="post" action="/retry-error" style="display:inline;margin-left:6px;">'
-                    '<input type="hidden" name="csrf" value="' + html.escape(csrf) + '">'
-                    '<input type="hidden" name="file" value="' + html.escape(base_clean) + '">'
-                    '<button class="btn-secondary" type="submit" style="padding:2px 8px;font-size:11px;">Ponów</button>'
-                    '</form>'
-                )
-            file_state = '<span class="badge" style="background:#78350f;color:#fde68a;">BRAK W HISTORII</span>' + retry_btn
-        else:
+        base_clean = _clean_partial_basename(target) if target != "—" else ""
+        retry_btn = ""
+        if base_clean and logged_in and csrf:
+            retry_btn = (
+                ' <form method="post" action="/retry-error" style="display:inline;margin-left:6px;">'
+                '<input type="hidden" name="csrf" value="' + html.escape(csrf) + '">'
+                '<input type="hidden" name="file" value="' + html.escape(base_clean) + '">'
+                '<button class="btn-secondary" type="submit" style="padding:2px 8px;font-size:11px;">Ponów</button>'
+                '</form>'
+            )
+
+        if not base_clean:
             file_state = '<span class="muted">—</span>'
+        elif base_clean in retry_map:
+            if retry_map[base_clean] == "requires_attention":
+                file_state = '<span class="badge" style="background:#7f1d1d;color:#fecaca;">WYMAGA UWAGI</span>' + retry_btn
+            else:
+                file_state = '<span class="badge" style="background:#1e3a8a;color:#bfdbfe;">W KOLEJCE PONOWIEŃ</span>' + retry_btn
+        elif _is_error_resolved_after(base_clean, ts_str if ts_str != "—" else "", retry_map, ok_ts_map):
+            file_state = '<span class="badge" style="background:#14532d;color:#86efac;">POBRANY PÓŹNIEJ</span>'
+        else:
+            file_state = '<span class="badge" style="background:#78350f;color:#fde68a;">NIEPOBRANY PO BŁĘDZIE</span>' + retry_btn
 
         ts_short = ts_str[5:] if len(ts_str) == 19 else ts_str
         rows.append(
@@ -1958,34 +2210,15 @@ def render_errors_table_html(err_lines: List[str], logged_in: bool = False, csrf
     )
 
 
-
 def _extract_err_basename(raw_line: str) -> str:
-    line = raw_line.strip()
-    if not line:
-        return ""
-    target = ""
-    if line.startswith("{") and line.endswith("}"):
-        try:
-            obj = json.loads(line)
-            target = str(obj.get("object") or "")
-        except Exception:
-            target = ""
-    else:
-        m_file = re.search(r"pliku\s+(\S+)", line)
-        if m_file:
-            target = m_file.group(1)
-    if not target:
-        return ""
-    base = target.rsplit("/", 1)[-1]
-    base = re.sub(r"\.[0-9a-fA-F]{6,12}\.partial$", "", base)
-    base = re.sub(r"\.part$", "", base)
-    return base
+    return _extract_err_meta(raw_line)[1]
 
 
 def clean_resolved_errors() -> int:
     if not ERR_LOG.exists():
         return 0
-    history_names = _load_history_basenames()
+    retry_map = _load_retry_status_by_basename()
+    ok_ts_map = _load_latest_ok_ts_by_basename()
     size = ERR_LOG.stat().st_size
     offset = 0
     if ERR_OFFSET_FILE.exists():
@@ -2008,8 +2241,8 @@ def clean_resolved_errors() -> int:
         s = line.strip()
         if not s:
             continue
-        base = _extract_err_basename(s)
-        if base and base in history_names:
+        err_ts, base = _extract_err_meta(s)
+        if _is_error_resolved_after(base, err_ts, retry_map, ok_ts_map):
             removed += 1
             continue
         kept.append(s)
@@ -2168,6 +2401,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._redirect("/login?err=" + quote("Zaloguj się, aby zmieniać limity."))
                 return
             self._send_html(build_settings_page(csrf, msg, err))
+            return
+        if parsed.path == "/status.js":
+            js = STATUS_JS_PAYLOAD
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(js)))
+            self.send_header("Cache-Control", "no-store")
+            self._security_headers()
+            self.end_headers()
+            self.wfile.write(js)
             return
         if parsed.path == "/jobs.js":
             if not logged_in:
